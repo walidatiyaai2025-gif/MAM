@@ -11,6 +11,7 @@ using MAM.Infrastructure.Processing;
 using MAM.Infrastructure.Protection;
 using MAM.Infrastructure.Secrets;
 using MAM.Infrastructure.Storage;
+using Microsoft.Data.SqlClient;
 
 Console.OutputEncoding = new System.Text.UTF8Encoding(false);
 
@@ -83,8 +84,13 @@ if (!processingOnly && !protectionHealth.IsReady)
 
 Console.WriteLine(JsonSerializer.Serialize(new { service = "MAM.Worker", phase = "P12", status = protectionHealth.IsReady ? "Ready" : "Degraded", correlationId = Guid.NewGuid().ToString("N"), workerId, build, primary = primary.TargetId, backup = protectionHealth.BackupTargetId, discovery = discoveryHealth.Provider, visual = new { visualHealth.IsReady, visualHealth.Provider, visualHealth.ModelId, visualHealth.ModelVersion, visualHealth.Dimensions }, processOutputEncoding = Console.OutputEncoding.WebName }));
 
+// Keep the worker alive when a transient SQL error prevents leasing the next job.
+// A lease cannot be assumed acquired until LeaseNextAsync has committed successfully.
+var consecutiveLeaseFailures = 0;
 do
 {
+    try
+    {
     var didWork = false;
 
     if (!backupOnly)
@@ -225,6 +231,33 @@ do
 
     if (once) break;
     if (!didWork) await Task.Delay(1000);
+    consecutiveLeaseFailures = 0;
+    }
+    catch (SqlException ex)
+    {
+        // SQL timeout/deadlock/connection loss must not terminate the entire worker.
+        // Never change a job's state here: the database lease is authoritative.
+        consecutiveLeaseFailures = Math.Min(30, consecutiveLeaseFailures + 1);
+        var backoffSeconds = Math.Min(60, 1 << Math.Min(consecutiveLeaseFailures, 6));
+        var correlationId = Guid.NewGuid().ToString("N");
+        runtimeInspector.Write(new RuntimeDiagnosticEvent(
+            "Error", "worker-sql-cycle-failed", ex.Message, ex.GetType().FullName,
+            ex.ToString(), correlationId,
+            Metadata: new Dictionary<string, string?>
+            {
+                ["sqlErrorNumber"] = ex.Number.ToString(),
+                ["consecutiveFailures"] = consecutiveLeaseFailures.ToString(),
+                ["backoffSeconds"] = backoffSeconds.ToString(),
+                ["workerId"] = workerId
+            }));
+        Console.Error.WriteLine(JsonSerializer.Serialize(new
+        {
+            eventName = "worker-sql-cycle-failed", correlationId, workerId,
+            error = ex.GetType().Name, sqlErrorNumber = ex.Number, backoffSeconds
+        }));
+        if (once) { Environment.ExitCode = 7; return; }
+        await Task.Delay(TimeSpan.FromSeconds(backoffSeconds));
+    }
 }
 while (true);
 
