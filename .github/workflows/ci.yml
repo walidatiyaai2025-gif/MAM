@@ -48,6 +48,9 @@ jobs:
       - name: Foundation acceptance checks
         run: dotnet run --project tests/MAM.Foundation.Checks/MAM.Foundation.Checks.csproj --configuration Release --no-build -- config/appsettings.Development.template.json config/appsettings.Production.template.json
 
+      - name: Same-asset parallel scheduler executable regression
+        run: dotnet run --project tests/MAM.SameAssetParallel.Acceptance/MAM.SameAssetParallel.Acceptance.csproj --configuration Release -p:SourceRevisionId=${{ github.sha }}
+
       - name: P01 UI contract acceptance checks
         run: dotnet run --project tests/MAM.P01.UiAcceptance.Checks/MAM.P01.UiAcceptance.Checks.csproj --configuration Release
 
