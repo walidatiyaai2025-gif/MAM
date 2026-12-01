@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Runtime.ExceptionServices;
 using System.Text.RegularExpressions;
 using MAM.Application.Diagnostics;
 using MAM.Application.Discovery;
@@ -99,82 +100,33 @@ do
         if (job is not null)
         {
             didWork = true;
-            var correlationId = $"processing-{job.JobId:N}";
-            Console.WriteLine(JsonSerializer.Serialize(new { eventName = "leased", correlationId, job.JobId, job.AssetId, job.ProfileId, job.AttemptCount, workerId }));
             if (legacyCrashAfterProcessingLease)
             {
+                var correlationId = $"processing-{job.JobId:N}";
                 Console.Error.WriteLine(JsonSerializer.Serialize(new { eventName = "intentional-crash-after-lease", correlationId, job.JobId, workerId }));
                 Environment.ExitCode = 86;
                 return;
             }
 
-            try
+            // One asset per polling cycle; only mutually independent profiles of that
+            // asset can share a batch. VisualSegments and VisualIndex always use the
+            // existing dependency-driven sequential execution path.
+            var batch = await SameAssetProcessingBatch.RunAsync(
+                job,
+                once ? 1 : settings.Jobs.MaxConcurrentIndependentProfilesPerAsset,
+                (assetId, excludedProfiles) => processing.LeaseNextIndependentForAssetAsync(assetId, workerId, excludedProfiles),
+                ProcessLeasedJobAsync);
+            if (batch.JobCount > 1)
             {
-                var documentProfile = string.Equals(job.ProfileId, BuiltInProcessingProfiles.Inspect, StringComparison.OrdinalIgnoreCase)
-                                      || string.Equals(job.ProfileId, BuiltInProcessingProfiles.PdfInline, StringComparison.OrdinalIgnoreCase)
-                                      || string.Equals(job.ProfileId, BuiltInProcessingProfiles.OcrText, StringComparison.OrdinalIgnoreCase);
-                if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.VisualSegments, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(job.ProfileId, BuiltInProcessingProfiles.VisualIndex, StringComparison.OrdinalIgnoreCase))
+                Console.WriteLine(JsonSerializer.Serialize(new
                 {
-                    await RunWithLeaseHeartbeatAsync(job, workerId, settings.Jobs, processing,
-                        token => visualProcessing.ProcessAsync(job, workerId, token));
-                }
-                else if (documentProfile && await document.CanHandleAsync(job.AssetId))
-                {
-                    await RunWithLeaseHeartbeatAsync(job, workerId, settings.Jobs, processing,
-                        token => document.ProcessAsync(job, workerId, token));
-                }
-                else if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.OcrText, StringComparison.OrdinalIgnoreCase))
-                {
-                    await discovery.SetExtractionStatusAsync(job.AssetId, DiscoverySources.Ocr, "Running", 10, "Running Arabic/English OCR.", false);
-                    await RunWithLeaseHeartbeatAsync(job, workerId, settings.Jobs, processing,
-                        token => ocr.ProcessAsync(job, workerId, token));
-                    await discovery.SetExtractionStatusAsync(job.AssetId, DiscoverySources.Ocr, "Running", 90, "Indexing OCR text and page boundaries.", false);
-                    await IndexOcrDerivativeAsync(job.AssetId, processing, discovery);
-                    await discovery.SetExtractionStatusAsync(job.AssetId, DiscoverySources.Ocr, "Succeeded", 100, "OCR text is indexed and searchable.", true);
-                }
-                else if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.TranscriptText, StringComparison.OrdinalIgnoreCase))
-                {
-                    await RunWithLeaseHeartbeatAsync(job, workerId, settings.Jobs, processing,
-                        token => transcript.ProcessAsync(job, workerId, token));
-                    await QueueOrRetryAsync(job.AssetId, BuiltInProcessingProfiles.VisualSegments, processing, workerId);
-                }
-                else
-                {
-                    await RunWithLeaseHeartbeatAsync(job, workerId, settings.Jobs, processing,
-                        token => processing.ProcessAsync(job, workerId, token));
-                    if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.Inspect, StringComparison.OrdinalIgnoreCase))
-                        await IndexDetectedMetadataAsync(job.AssetId, processing, discovery);
-                    if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.ImagePreview, StringComparison.OrdinalIgnoreCase))
-                        await QueueOrRetryAsync(job.AssetId, BuiltInProcessingProfiles.VisualIndex, processing, workerId);
-                }
-                Console.WriteLine(JsonSerializer.Serialize(new { eventName = "completed", correlationId, job.JobId, job.AssetId, job.ProfileId, workerId }));
+                    eventName = "same-asset-parallel-batch-finished",
+                    assetId = batch.AssetId, jobs = batch.JobCount, failed = batch.FailedJobCount,
+                    workerId
+                }));
             }
-            catch (Exception ex)
-            {
-                runtimeInspector.Write(new RuntimeDiagnosticEvent(
-                    "Error",
-                    "processing-job-failed",
-                    ex.Message,
-                    ex.GetType().FullName,
-                    ex.ToString(),
-                    correlationId,
-                    Metadata: new Dictionary<string, string?>
-                    {
-                        ["jobId"] = job.JobId.ToString("D"),
-                        ["assetId"] = job.AssetId.ToString("D"),
-                        ["profileId"] = job.ProfileId,
-                        ["workerId"] = workerId
-                    }));
-                if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.OcrText, StringComparison.OrdinalIgnoreCase))
-                {
-                    try { await discovery.SetExtractionStatusAsync(job.AssetId, DiscoverySources.Ocr, "Failed", 0, Short(ex.Message, 280), false); } catch { }
-                }
-                var detail = Short(ex.Message, 800);
-                Console.Error.WriteLine(JsonSerializer.Serialize(new { eventName = "failed", correlationId, job.JobId, job.AssetId, job.ProfileId, error = ex.GetType().Name, detail, workerId }));
-                if (once) { Environment.ExitCode = 4; return; }
-            }
-
+            if (once && batch.FailedJobCount > 0) { Environment.ExitCode = 4; return; }
+            if (batch.LeaseError is not null) ExceptionDispatchInfo.Capture(batch.LeaseError).Throw();
             if (once) break;
         }
     }
@@ -260,6 +212,81 @@ do
     }
 }
 while (true);
+
+// Each profile retains its own SQL lease, heartbeat, failure record and completion
+// status. A failure here never cancels a sibling profile of the same asset.
+async Task<bool> ProcessLeasedJobAsync(ProcessingJobSnapshot job)
+{
+    var correlationId = $"processing-{job.JobId:N}";
+    Console.WriteLine(JsonSerializer.Serialize(new { eventName = "leased", correlationId, job.JobId, job.AssetId, job.ProfileId, job.AttemptCount, workerId }));
+    try
+    {
+        var documentProfile = string.Equals(job.ProfileId, BuiltInProcessingProfiles.Inspect, StringComparison.OrdinalIgnoreCase)
+                              || string.Equals(job.ProfileId, BuiltInProcessingProfiles.PdfInline, StringComparison.OrdinalIgnoreCase)
+                              || string.Equals(job.ProfileId, BuiltInProcessingProfiles.OcrText, StringComparison.OrdinalIgnoreCase);
+        if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.VisualSegments, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(job.ProfileId, BuiltInProcessingProfiles.VisualIndex, StringComparison.OrdinalIgnoreCase))
+        {
+            await RunWithLeaseHeartbeatAsync(job, workerId, settings.Jobs, processing,
+                token => visualProcessing.ProcessAsync(job, workerId, token));
+        }
+        else if (documentProfile && await document.CanHandleAsync(job.AssetId))
+        {
+            await RunWithLeaseHeartbeatAsync(job, workerId, settings.Jobs, processing,
+                token => document.ProcessAsync(job, workerId, token));
+        }
+        else if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.OcrText, StringComparison.OrdinalIgnoreCase))
+        {
+            await discovery.SetExtractionStatusAsync(job.AssetId, DiscoverySources.Ocr, "Running", 10, "Running Arabic/English OCR.", false);
+            await RunWithLeaseHeartbeatAsync(job, workerId, settings.Jobs, processing,
+                token => ocr.ProcessAsync(job, workerId, token));
+            await discovery.SetExtractionStatusAsync(job.AssetId, DiscoverySources.Ocr, "Running", 90, "Indexing OCR text and page boundaries.", false);
+            await IndexOcrDerivativeAsync(job.AssetId, processing, discovery);
+            await discovery.SetExtractionStatusAsync(job.AssetId, DiscoverySources.Ocr, "Succeeded", 100, "OCR text is indexed and searchable.", true);
+        }
+        else if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.TranscriptText, StringComparison.OrdinalIgnoreCase))
+        {
+            await RunWithLeaseHeartbeatAsync(job, workerId, settings.Jobs, processing,
+                token => transcript.ProcessAsync(job, workerId, token));
+            await QueueOrRetryAsync(job.AssetId, BuiltInProcessingProfiles.VisualSegments, processing, workerId);
+        }
+        else
+        {
+            await RunWithLeaseHeartbeatAsync(job, workerId, settings.Jobs, processing,
+                token => processing.ProcessAsync(job, workerId, token));
+            if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.Inspect, StringComparison.OrdinalIgnoreCase))
+                await IndexDetectedMetadataAsync(job.AssetId, processing, discovery);
+            if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.ImagePreview, StringComparison.OrdinalIgnoreCase))
+                await QueueOrRetryAsync(job.AssetId, BuiltInProcessingProfiles.VisualIndex, processing, workerId);
+        }
+        Console.WriteLine(JsonSerializer.Serialize(new { eventName = "completed", correlationId, job.JobId, job.AssetId, job.ProfileId, workerId }));
+        return true;
+    }
+    catch (Exception ex)
+    {
+        runtimeInspector.Write(new RuntimeDiagnosticEvent(
+            "Error",
+            "processing-job-failed",
+            ex.Message,
+            ex.GetType().FullName,
+            ex.ToString(),
+            correlationId,
+            Metadata: new Dictionary<string, string?>
+            {
+                ["jobId"] = job.JobId.ToString("D"),
+                ["assetId"] = job.AssetId.ToString("D"),
+                ["profileId"] = job.ProfileId,
+                ["workerId"] = workerId
+            }));
+        if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.OcrText, StringComparison.OrdinalIgnoreCase))
+        {
+            try { await discovery.SetExtractionStatusAsync(job.AssetId, DiscoverySources.Ocr, "Failed", 0, Short(ex.Message, 280), false); } catch { }
+        }
+        var detail = Short(ex.Message, 800);
+        Console.Error.WriteLine(JsonSerializer.Serialize(new { eventName = "failed", correlationId, job.JobId, job.AssetId, job.ProfileId, error = ex.GetType().Name, detail, workerId }));
+        return false;
+    }
+}
 
 static async Task RunWithLeaseHeartbeatAsync(
     ProcessingJobSnapshot job,
