@@ -192,6 +192,9 @@ public static class MamSettingsValidator
         }
 
         Positive(settings.Jobs.MaxConcurrentMediaJobsPerWorker, "Jobs.MaxConcurrentMediaJobsPerWorker", errors);
+        if (settings.Jobs.MaxConcurrentIndependentProfilesPerAsset is < 1 or > 4)
+            errors.Add("Jobs.MaxConcurrentIndependentProfilesPerAsset must be between 1 and 4.");
+
         Positive(settings.Jobs.MaxConcurrentBackupJobsPerWorker, "Jobs.MaxConcurrentBackupJobsPerWorker", errors);
         Positive(settings.Jobs.LeaseSeconds, "Jobs.LeaseSeconds", errors);
         Positive(settings.Jobs.HeartbeatSeconds, "Jobs.HeartbeatSeconds", errors);
