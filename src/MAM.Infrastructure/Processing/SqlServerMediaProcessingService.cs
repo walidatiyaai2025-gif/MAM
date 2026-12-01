@@ -172,6 +172,76 @@ public sealed class SqlServerMediaProcessingService : IMediaProcessingService
         return await GetJobAsync(id.Value, cancellationToken);
     }
 
+    /// <summary>
+    /// Claims only another independent profile for the SAME original asset.
+    /// The existing UPDLOCK/READPAST and durable lease-owner checks still prevent
+    /// double-processing when other Workers or scheduled instances are running.
+    /// </summary>
+    public async Task<ProcessingJobSnapshot?> LeaseNextIndependentForAssetAsync(
+        Guid assetId,
+        string workerId,
+        IReadOnlyCollection<string> excludedProfiles,
+        CancellationToken cancellationToken = default)
+    {
+        workerId = NormalizeWorker(workerId);
+        if (assetId == Guid.Empty) throw new ArgumentException("Asset ID is required.", nameof(assetId));
+        ArgumentNullException.ThrowIfNull(excludedProfiles);
+        var excluded = excludedProfiles.Where(static profile => !string.IsNullOrWhiteSpace(profile))
+            .Distinct(StringComparer.OrdinalIgnoreCase).Take(8).ToArray();
+        var exclusion = excluded.Length == 0 ? string.Empty :
+            "AND j.ProfileId NOT IN (" + string.Join(",", Enumerable.Range(0, excluded.Length).Select(i => "@Excluded" + i)) + ")";
+        await using var connection = await _connections.OpenAsync(cancellationToken);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var selectSql = $"""
+            SELECT TOP (1) j.JobId
+            FROM dbo.MamProcessingJob AS j WITH (UPDLOCK,READPAST,ROWLOCK)
+            WHERE j.AssetId=@AssetId AND j.State=0 AND j.AttemptCount < @MaxAttempts
+              AND j.ProfileId IN (N'inspect-v1',N'video-proxy-v1',N'image-preview-v1',
+                                  N'audio-preview-v1',N'pdf-inline-v1',N'ocr-text-v1',
+                                  N'transcript-text-v1')
+              {exclusion}
+              AND NOT EXISTS (
+                  SELECT 1 FROM dbo.MamProcessingJob AS active
+                  WHERE active.AssetId=j.AssetId AND active.ProfileId=j.ProfileId AND active.State=1
+              )
+            ORDER BY CASE WHEN j.ProfileId IN (N'video-proxy-v1',N'image-preview-v1',N'audio-preview-v1')
+                          THEN 1 ELSE 0 END, j.CreatedAtUtc, j.JobId;
+            """;
+        Guid? id;
+        await using (var select = new SqlCommand(selectSql, connection, transaction) { CommandTimeout = _connections.CommandTimeoutSeconds })
+        {
+            select.Parameters.AddWithValue("@AssetId", assetId);
+            select.Parameters.AddWithValue("@MaxAttempts", _settings.Jobs.MaxAttempts);
+            for (var i = 0; i < excluded.Length; i++) select.Parameters.AddWithValue("@Excluded" + i, excluded[i]);
+            id = await select.ExecuteScalarAsync(cancellationToken) as Guid?;
+        }
+
+        if (id is null)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return null;
+        }
+
+        const string leaseSql = """
+            UPDATE dbo.MamProcessingJob SET State=1,AttemptCount=AttemptCount+1,LeaseOwner=@WorkerId,
+                LeaseExpiresAtUtc=@LeaseExpires,LastHeartbeatAtUtc=@Now,LastError=NULL,UpdatedAtUtc=@Now
+            WHERE JobId=@JobId AND AssetId=@AssetId AND State=0 AND AttemptCount < @MaxAttempts;
+            """;
+        await using (var lease = new SqlCommand(leaseSql, connection, transaction) { CommandTimeout = _connections.CommandTimeoutSeconds })
+        {
+            lease.Parameters.AddWithValue("@WorkerId", workerId);
+            lease.Parameters.AddWithValue("@Now", DateTime.UtcNow);
+            lease.Parameters.AddWithValue("@LeaseExpires", DateTime.UtcNow.AddSeconds(Math.Max(1, _settings.Jobs.LeaseSeconds)));
+            lease.Parameters.AddWithValue("@JobId", id.Value);
+            lease.Parameters.AddWithValue("@AssetId", assetId);
+            lease.Parameters.AddWithValue("@MaxAttempts", _settings.Jobs.MaxAttempts);
+            if (await lease.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw Error("processing_lease_conflict", "Same-asset processing lease changed.", 409);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return await GetJobAsync(id.Value, cancellationToken);
+    }
+
     public async Task HeartbeatAsync(Guid jobId, string workerId, CancellationToken cancellationToken = default)
     {
         workerId = NormalizeWorker(workerId);
@@ -371,12 +441,16 @@ public sealed class SqlServerMediaProcessingService : IMediaProcessingService
     {
         await using var connection = await _connections.OpenAsync(cancellationToken);
         const string sql = """
-            IF EXISTS(SELECT 1 FROM dbo.MamTechnicalMetadata WHERE AssetId=@AssetId)
-                UPDATE dbo.MamTechnicalMetadata SET MediaType=@MediaType,DurationSeconds=@Duration,Width=@Width,Height=@Height,VideoCodec=@VideoCodec,
-                    AudioCodec=@AudioCodec,AudioChannels=@Channels,AudioSampleRate=@Rate,RawJson=@RawJson,InspectedAtUtc=@Inspected WHERE AssetId=@AssetId;
-            ELSE
-                INSERT dbo.MamTechnicalMetadata(AssetId,MediaType,DurationSeconds,Width,Height,VideoCodec,AudioCodec,AudioChannels,AudioSampleRate,RawJson,InspectedAtUtc)
-                VALUES(@AssetId,@MediaType,@Duration,@Width,@Height,@VideoCodec,@AudioCodec,@Channels,@Rate,@RawJson,@Inspected);
+            -- Serialise the first insert for an asset when multiple profiles finish
+            -- inspection concurrently. UPDLOCK/HOLDLOCK protects the missing-key range.
+            INSERT dbo.MamTechnicalMetadata(AssetId,MediaType,DurationSeconds,Width,Height,VideoCodec,AudioCodec,AudioChannels,AudioSampleRate,RawJson,InspectedAtUtc)
+            SELECT @AssetId,@MediaType,@Duration,@Width,@Height,@VideoCodec,@AudioCodec,@Channels,@Rate,@RawJson,@Inspected
+            WHERE NOT EXISTS (
+                SELECT 1 FROM dbo.MamTechnicalMetadata WITH (UPDLOCK,HOLDLOCK) WHERE AssetId=@AssetId
+            );
+            UPDATE dbo.MamTechnicalMetadata SET MediaType=@MediaType,DurationSeconds=@Duration,Width=@Width,Height=@Height,VideoCodec=@VideoCodec,
+                AudioCodec=@AudioCodec,AudioChannels=@Channels,AudioSampleRate=@Rate,RawJson=@RawJson,InspectedAtUtc=@Inspected
+            WHERE AssetId=@AssetId;
             """;
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = _connections.CommandTimeoutSeconds };
         command.Parameters.AddWithValue("@AssetId", m.AssetId); command.Parameters.AddWithValue("@MediaType", m.MediaType);
