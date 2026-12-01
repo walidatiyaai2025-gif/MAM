@@ -149,6 +149,9 @@ public sealed class CaptureSettings
 public sealed class JobsSettings
 {
     public int MaxConcurrentMediaJobsPerWorker { get; set; }
+    // Bounded profiles of a single asset, not independent assets. Missing in legacy
+    // production JSON so existing installations gain same-asset concurrency safely.
+    public int MaxConcurrentIndependentProfilesPerAsset { get; set; } = 4;
     public int MaxConcurrentBackupJobsPerWorker { get; set; }
     public int LeaseSeconds { get; set; }
     public int HeartbeatSeconds { get; set; }
