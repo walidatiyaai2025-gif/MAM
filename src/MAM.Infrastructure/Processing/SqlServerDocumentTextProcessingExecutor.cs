@@ -187,11 +187,15 @@ public sealed class SqlServerDocumentTextProcessingExecutor
         var raw = JsonSerializer.Serialize(new { format = new { format_name = extension.TrimStart('.'), tags = metadata }, streams = Array.Empty<object>() });
         await using var connection = await _connections.OpenAsync(cancellationToken);
         const string sql = """
-            IF EXISTS(SELECT 1 FROM dbo.MamTechnicalMetadata WHERE AssetId=@AssetId)
-              UPDATE dbo.MamTechnicalMetadata SET MediaType=N'Document',DurationSeconds=NULL,Width=NULL,Height=NULL,VideoCodec=NULL,AudioCodec=NULL,AudioChannels=NULL,AudioSampleRate=NULL,RawJson=@Raw,InspectedAtUtc=@Now WHERE AssetId=@AssetId;
-            ELSE
-              INSERT dbo.MamTechnicalMetadata(AssetId,MediaType,DurationSeconds,Width,Height,VideoCodec,AudioCodec,AudioChannels,AudioSampleRate,RawJson,InspectedAtUtc)
-              VALUES(@AssetId,N'Document',NULL,NULL,NULL,NULL,NULL,NULL,NULL,@Raw,@Now);
+            -- Serialize a missing metadata row when document inspect/OCR profiles
+            -- for the same asset finish concurrently. Never insert twice.
+            INSERT dbo.MamTechnicalMetadata(AssetId,MediaType,DurationSeconds,Width,Height,VideoCodec,AudioCodec,AudioChannels,AudioSampleRate,RawJson,InspectedAtUtc)
+            SELECT @AssetId,N'Document',NULL,NULL,NULL,NULL,NULL,NULL,NULL,@Raw,@Now
+            WHERE NOT EXISTS (
+                SELECT 1 FROM dbo.MamTechnicalMetadata WITH (UPDLOCK,HOLDLOCK) WHERE AssetId=@AssetId
+            );
+            UPDATE dbo.MamTechnicalMetadata SET MediaType=N'Document',DurationSeconds=NULL,Width=NULL,Height=NULL,VideoCodec=NULL,AudioCodec=NULL,
+                AudioChannels=NULL,AudioSampleRate=NULL,RawJson=@Raw,InspectedAtUtc=@Now WHERE AssetId=@AssetId;
             """;
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = _connections.CommandTimeoutSeconds };
         command.Parameters.AddWithValue("@AssetId", assetId); command.Parameters.AddWithValue("@Raw", raw); command.Parameters.AddWithValue("@Now", DateTime.UtcNow);
