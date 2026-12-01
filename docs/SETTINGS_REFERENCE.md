@@ -173,6 +173,7 @@ Do not hard-code one resolution for every source. Maintain aspect ratio and avoi
 | Setting | Example | Required | Notes |
 |---|---|---:|---|
 | `Jobs.MaxConcurrentMediaJobsPerWorker` | hardware-based | Yes | Capacity controlled |
+| `Jobs.MaxConcurrentIndependentProfilesPerAsset` | `4` (range 1–4) | Yes | Run independent profiles of **one asset** simultaneously; legacy production configs default to four. Visual-segments and visual-index remain dependency-driven. Set to 1 to restore sequential processing. |
 | `Jobs.MaxConcurrentBackupJobsPerWorker` | storage-based | Yes | Avoid saturating backup |
 | `Jobs.LeaseSeconds` | `120` | Yes | Durable worker lease |
 | `Jobs.HeartbeatSeconds` | `30` | Yes | Detect abandoned jobs |
