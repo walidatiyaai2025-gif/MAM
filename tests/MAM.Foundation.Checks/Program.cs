@@ -69,6 +69,28 @@ try
     var processingTool = File.ReadAllText("src/MAM.Infrastructure/Processing/ProcessingExternalTool.cs");
     var processingPage = File.ReadAllText("src/MAM.Api/P127ProcessingEndpoints.cs");
 
+    var assetBatchSource = File.ReadAllText("src/MAM.Worker/SameAssetProcessingBatch.cs");
+    var mediaServiceSource = File.ReadAllText("src/MAM.Infrastructure/Processing/SqlServerMediaProcessingService.cs");
+    var documentServiceSource = File.ReadAllText("src/MAM.Infrastructure/Processing/SqlServerDocumentTextProcessingExecutor.cs");
+    var discoveryServiceSource = File.ReadAllText("src/MAM.Infrastructure/Discovery/SqlServerDiscoveryService.cs");
+    Check(workerProgram.Contains("SameAssetProcessingBatch.RunAsync", StringComparison.Ordinal) &&
+          workerProgram.Contains("MaxConcurrentIndependentProfilesPerAsset", StringComparison.Ordinal),
+        "Worker must execute bounded same-asset profile batches rather than unrelated assets.");
+    Check(assetBatchSource.Contains("first.AssetId", StringComparison.Ordinal) &&
+          assetBatchSource.Contains("Task.WhenAll(tasks)", StringComparison.Ordinal) &&
+          assetBatchSource.Contains("CanRunInParallel", StringComparison.Ordinal),
+        "Parallel batching must be constrained by asset identity, independence and all-job completion.");
+    Check(!assetBatchSource.Contains("BuiltInProcessingProfiles.VisualSegments,", StringComparison.Ordinal) &&
+          !assetBatchSource.Contains("BuiltInProcessingProfiles.VisualIndex,", StringComparison.Ordinal),
+        "Dependent visual profiles must not be added to the independent batch allowlist.");
+    Check(mediaServiceSource.Contains("LeaseNextIndependentForAssetAsync", StringComparison.Ordinal) &&
+          mediaServiceSource.Contains("j.AssetId=@AssetId", StringComparison.Ordinal) &&
+          mediaServiceSource.Contains("UPDLOCK,READPAST,ROWLOCK", StringComparison.Ordinal),
+        "Same-asset sibling leasing must be scoped and SQL-locked.");
+    Check(mediaServiceSource.Contains("MamTechnicalMetadata WITH (UPDLOCK,HOLDLOCK)", StringComparison.Ordinal) &&
+          documentServiceSource.Contains("MamTechnicalMetadata WITH (UPDLOCK,HOLDLOCK)", StringComparison.Ordinal) &&
+          discoveryServiceSource.Contains("MamAssetSearchContent WITH (HOLDLOCK)", StringComparison.Ordinal),
+        "Concurrent profile results must not race on first technical/discovery metadata insert.");
     Check(workerProgram.Contains("RunWithLeaseHeartbeatAsync", StringComparison.Ordinal),
         "Worker must keep every leased processing job alive during long-running stages.");
     Check(workerProgram.Contains("catch (SqlException ex)", StringComparison.Ordinal) &&
@@ -105,6 +127,8 @@ try
     Check(development.Upload.ChecksumAlgorithm == "SHA256", "Upload checksum algorithm must be SHA256.");
     Check(development.Server.Health.EndpointEnabled, "Health endpoint must be enabled.");
     Check(development.Jobs.StaleJobRecoveryEnabled, "Stale job recovery must be enabled.");
+    Check(development.Jobs.MaxConcurrentIndependentProfilesPerAsset is >= 1 and <= 4,
+        "Same-asset processing limit must be a bounded configured value.");
     Check(development.Search.FacetsEnabled, "Search facets must be enabled.");
     Check(development.Retention.PurgePrimaryAndBackupTogether, "Deletion workflow must preserve Primary/Backup consistency.");
     Check(!development.Logging.IncludeSensitiveMetadata, "Sensitive metadata logging must remain disabled.");
