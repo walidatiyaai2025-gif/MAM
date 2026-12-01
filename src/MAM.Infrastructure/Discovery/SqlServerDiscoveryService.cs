@@ -224,7 +224,7 @@ public sealed class SqlServerDiscoveryService : IDiscoveryService
         await using var connection = await _connections.OpenAsync(cancellationToken);
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
         const string upsert = """
-            MERGE dbo.MamAssetSearchContent AS target
+            MERGE dbo.MamAssetSearchContent WITH (HOLDLOCK) AS target
             USING (SELECT @AssetId AssetId,@SourceKind SourceKind) AS source
               ON target.AssetId=source.AssetId AND target.SourceKind=source.SourceKind
             WHEN MATCHED THEN UPDATE SET Language=@Language,ContentText=@Text,SearchTextNormalized=@Normalized,ContentSha256=@Sha,UpdatedAtUtc=@Now
