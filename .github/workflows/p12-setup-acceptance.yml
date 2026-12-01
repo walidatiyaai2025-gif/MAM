@@ -22,6 +22,7 @@ jobs:
             '.\eng\p12-build-setups.ps1',
             '.\eng\build-mac-uploader.ps1',
             '.\eng\p12-setup-acceptance.ps1',
+            '.\eng\p12-preupgrade-manifest-acceptance.ps1',
             '.\eng\p12-demo-setup-acceptance.ps1',
             '.\eng\p12-demo-visual-acceptance.ps1',
             '.\deploy\setup\Configure-MamServer.ps1',
@@ -45,6 +46,9 @@ jobs:
             }
           }
           Write-Host 'Setup PowerShell syntax: SUCCESS'
+      - name: Production pre-upgrade manifest rename and tamper regression
+        shell: powershell
+        run: .\eng\p12-preupgrade-manifest-acceptance.ps1
       - name: Windows PowerShell 5.1 maintenance host smoke test
         shell: powershell
         run: |
