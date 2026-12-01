@@ -71,6 +71,13 @@ try
 
     Check(workerProgram.Contains("RunWithLeaseHeartbeatAsync", StringComparison.Ordinal),
         "Worker must keep every leased processing job alive during long-running stages.");
+    Check(workerProgram.Contains("catch (SqlException ex)", StringComparison.Ordinal) &&
+          workerProgram.Contains("worker-sql-cycle-failed", StringComparison.Ordinal) &&
+          workerProgram.Contains("consecutiveLeaseFailures", StringComparison.Ordinal) &&
+          workerProgram.Contains("await Task.Delay(TimeSpan.FromSeconds(backoffSeconds))", StringComparison.Ordinal),
+        "Worker must survive a SQL timeout during lease acquisition with bounded retry and diagnostics.");
+    Check(workerProgram.Contains("if (once) { Environment.ExitCode = 7; return; }", StringComparison.Ordinal),
+        "One-shot Worker must report failure when SQL lease acquisition fails.");
     Check(workerProgram.Contains("PeriodicTimer", StringComparison.Ordinal),
         "Worker lease keepalive must renew periodically instead of only between processing stages.");
     Check(workerProgram.Contains("processing.HeartbeatAsync(job.JobId, workerId", StringComparison.Ordinal),
