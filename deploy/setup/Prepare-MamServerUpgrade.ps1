@@ -192,6 +192,35 @@ function Stop-MaintenanceHost {
   Remove-Item -LiteralPath $maintenanceStatePath -Force -ErrorAction SilentlyContinue
   $script:maintenanceStarted=$false
 }
+function Get-VerifiedServerInstallerHash([string]$Path,[string]$ExpectedVersion,[string]$ExpectedCommit) {
+  if([string]::IsNullOrWhiteSpace($Path) -or -not(Test-Path -LiteralPath $Path -PathType Leaf)){ return $null }
+  $hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+  $manifestPath=Join-Path (Split-Path -Parent $Path) 'setup-manifest.json'
+  if(Test-Path -LiteralPath $manifestPath -PathType Leaf){
+    $manifest=Get-Content -Raw -LiteralPath $manifestPath|ConvertFrom-Json
+    if([string]::IsNullOrWhiteSpace($ExpectedVersion)){throw 'ReleaseVersion is required to verify the Server Setup manifest.'}
+    if(-not[string]::Equals([string]$manifest.version,$ExpectedVersion,[StringComparison]::Ordinal)){
+      throw "Server Setup manifest version does not match the requested release $ExpectedVersion."
+    }
+    if(-not[string]::IsNullOrWhiteSpace($ExpectedCommit) -and
+       -not[string]::Equals([string]$manifest.commit,$ExpectedCommit,[StringComparison]::OrdinalIgnoreCase)){
+      throw 'Server Setup manifest commit does not match the requested release.'
+    }
+    # Windows/browser downloads may append (1) to the EXE filename. Use the canonical
+    # release artifact name from the manifest, then verify the actual EXE's bytes and SHA-256.
+    # Never accept ambiguous entries, an unknown version, or a mismatched package hash.
+    $expectedArtifact="DiwanMAM-Server-Setup-$ExpectedVersion-x64.exe"
+    $entry=@($manifest.artifacts|Where-Object{[string]$_.file -ceq $expectedArtifact})
+    if($entry.Count -ne 1){throw "setup-manifest.json must contain the official Server Setup '$expectedArtifact' exactly once."}
+    if($hash -ne ([string]$entry[0].sha256).ToLowerInvariant()){
+      throw 'Server Setup SHA256 does not match setup-manifest.json.'
+    }
+    if((Get-Item -LiteralPath $Path).Length -ne [long]$entry[0].bytes){
+      throw 'Server Setup length does not match setup-manifest.json.'
+    }
+  }
+  return $hash
+}
 function Stop-MamRuntime {
   foreach($task in @('Diwan MAM API','Diwan MAM Web','Diwan MAM Worker')){ Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue }
   Start-Sleep -Seconds 2
@@ -293,17 +322,7 @@ try {
   $null=$verifyCommand.ExecuteNonQuery()
   $sqlConnection.Close(); $sqlConnection.Dispose(); $sqlConnection=$null
 
-  $installerHash=$null
-  if(-not[string]::IsNullOrWhiteSpace($InstallerPath)-and(Test-Path -LiteralPath $InstallerPath -PathType Leaf)){
-    $installerHash=(Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $manifestPath=Join-Path (Split-Path -Parent $InstallerPath) 'setup-manifest.json'
-    if(Test-Path -LiteralPath $manifestPath -PathType Leaf){
-      $manifest=Get-Content -Raw -LiteralPath $manifestPath|ConvertFrom-Json
-      $entry=@($manifest.artifacts|Where-Object{$_.file -eq [IO.Path]::GetFileName($InstallerPath)})
-      if($entry.Count -ne 1){ throw 'setup-manifest.json does not contain this Server Setup exactly once.' }
-      if($installerHash -ne ([string]$entry[0].sha256).ToLowerInvariant()){ throw 'Server Setup SHA256 does not match setup-manifest.json.' }
-    }
-  }
+  $installerHash=Get-VerifiedServerInstallerHash -Path $InstallerPath -ExpectedVersion $ReleaseVersion -ExpectedCommit $ReleaseCommit
 
   # Promote a fully-built safety set only after file copy + SQL backup verification
   # succeed. Keep the older rollback point until the new point has its evidence
