@@ -185,8 +185,10 @@ do
     if (!didWork) await Task.Delay(1000);
     consecutiveLeaseFailures = 0;
     }
-    catch (SqlException ex)
+    catch (Exception ex) when (ex is SqlException or TimeoutException ||
+                               ex is InvalidOperationException { InnerException: SqlException or TimeoutException })
     {
+        var sqlErrorNumber = (ex as SqlException ?? ex.InnerException as SqlException)?.Number;
         // SQL timeout/deadlock/connection loss must not terminate the entire worker.
         // Never change a job's state here: the database lease is authoritative.
         consecutiveLeaseFailures = Math.Min(30, consecutiveLeaseFailures + 1);
@@ -197,7 +199,7 @@ do
             ex.ToString(), correlationId,
             Metadata: new Dictionary<string, string?>
             {
-                ["sqlErrorNumber"] = ex.Number.ToString(),
+                ["sqlErrorNumber"] = sqlErrorNumber?.ToString(),
                 ["consecutiveFailures"] = consecutiveLeaseFailures.ToString(),
                 ["backoffSeconds"] = backoffSeconds.ToString(),
                 ["workerId"] = workerId
@@ -205,7 +207,7 @@ do
         Console.Error.WriteLine(JsonSerializer.Serialize(new
         {
             eventName = "worker-sql-cycle-failed", correlationId, workerId,
-            error = ex.GetType().Name, sqlErrorNumber = ex.Number, backoffSeconds
+            error = ex.GetType().Name, sqlErrorNumber, backoffSeconds
         }));
         if (once) { Environment.ExitCode = 7; return; }
         await Task.Delay(TimeSpan.FromSeconds(backoffSeconds));
