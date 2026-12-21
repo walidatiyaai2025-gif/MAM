@@ -44,6 +44,51 @@ public sealed class SqlServerBackupProtectionService : IBackupProtectionService
             throw new InvalidOperationException("Backup Storage target must be distinct from Primary Storage target.");
     }
 
+    // Read-only, bounded reconciliation against authoritative catalog identities.
+    public async Task<IReadOnlyList<StorageReconciliationItem>> ReconcileAsync(Guid? afterAssetId, int limit, CancellationToken cancellationToken = default)
+    {
+        var rows = new List<(Guid Id, string PrimaryTarget, string PrimaryKey, long Length, string Sha, string? BackupTarget, string? BackupKey)>();
+        await using (var connection = await _connections.OpenAsync(cancellationToken))
+        await using (var command = new SqlCommand(@"
+SELECT TOP (@limit) o.AssetId,o.StorageTargetId,o.ObjectKey,o.Length,o.Sha256,p.BackupTargetId,p.BackupObjectKey
+FROM dbo.MamMediaOriginal o LEFT JOIN dbo.MamBackupProtection p ON p.AssetId=o.AssetId
+WHERE (@after IS NULL OR o.AssetId>@after) ORDER BY o.AssetId;", connection) { CommandTimeout = _connections.CommandTimeoutSeconds })
+        {
+            command.Parameters.AddWithValue("@limit", Math.Clamp(limit, 1, 100));
+            command.Parameters.Add("@after", System.Data.SqlDbType.UniqueIdentifier).Value = (object?)afterAssetId ?? DBNull.Value;
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                rows.Add((reader.GetGuid(0),reader.GetString(1),reader.GetString(2),reader.GetInt64(3),reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5),reader.IsDBNull(6) ? null : reader.GetString(6)));
+        }
+        var result = new List<StorageReconciliationItem>(rows.Count);
+        foreach (var row in rows)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var primary = await VerifyLocationAsync(_primary,row.PrimaryTarget,row.PrimaryKey,row.Length,row.Sha,cancellationToken);
+            var backup = await VerifyLocationAsync(_backup,row.BackupTarget,row.BackupKey,row.Length,row.Sha,cancellationToken);
+            result.Add(new(row.Id,primary,backup,primary == "missing" && backup == "verified"));
+        }
+        return result;
+    }
+
+    private static async Task<string> VerifyLocationAsync(IStorageObjectStore store, string? target, string? key, long length, string sha, CancellationToken token)
+    {
+        if (target is null || key is null) return "not_registered";
+        if (!string.Equals(store.TargetId,target,StringComparison.OrdinalIgnoreCase)) return "target_mismatch";
+        try
+        {
+            var verification = await store.VerifyAsync(key,sha,token);
+            return !verification.Exists ? "missing" : verification.ChecksumMatches && verification.Length == length ? "verified" : "checksum_or_length_mismatch";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
+        {
+            return "unreadable";
+        }
+    }
+
+    public sealed record StorageReconciliationItem(Guid AssetId, string PrimaryStatus, string BackupStatus, bool VerifiedBackupRecoveryCandidate);
+
     public async Task<BackupProtectionHealth> GetHealthAsync(CancellationToken cancellationToken = default)
     {
         var primary = await _primary.GetHealthAsync(cancellationToken);
