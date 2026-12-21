@@ -203,7 +203,14 @@ public sealed class DurableUploadService : IDurableUploadService
         if (session.ReceivedLength != session.Session.ExpectedLength)
             throw Bad("upload_incomplete", $"Upload is incomplete: {session.ReceivedLength} of {session.Session.ExpectedLength} bytes received.", 409);
 
-        await _staging.ReconcileLengthAsync(sessionId, session.ReceivedLength, cancellationToken);
+        try
+        {
+            await _staging.ReconcileLengthAsync(sessionId, session.ReceivedLength, cancellationToken);
+        }
+        catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33)
+        {
+            throw Bad("upload_staging_busy", "Upload staging is temporarily locked. Retry finalization without uploading the file again.", 409);
+        }
         if (session.IsQuarantined)
         {
             await SetStateAsync(sessionId, UploadSessionState.Quarantined,
@@ -243,6 +250,7 @@ public sealed class DurableUploadService : IDurableUploadService
             write = await _primary.WriteAsync(objectKey, source, actualSha, cancellationToken);
         }
 
+        var commitAttempted = false;
         try
         {
             var verification = await _primary.VerifyAsync(objectKey, actualSha, cancellationToken);
@@ -288,6 +296,7 @@ public sealed class DurableUploadService : IDurableUploadService
                 if (await complete.ExecuteNonQueryAsync(cancellationToken) != 1)
                     throw Bad("session_completion_conflict", "Upload session changed before completion could be committed.", 409);
             }
+            commitAttempted = true;
             await transaction.CommitAsync(cancellationToken);
 
             await _audit.AppendAsync(NewAudit(actorId, "upload.primary.committed", sessionId, "Success",
@@ -297,7 +306,11 @@ public sealed class DurableUploadService : IDurableUploadService
         }
         catch
         {
-            await _primary.DeleteAsync(objectKey, CancellationToken.None);
+            // A failed commit response is ambiguous; post-commit audit or staging
+            // cleanup failures must never delete an authoritative original.
+            // Preserve the object for reconciliation if commit was attempted.
+            if (!commitAttempted)
+                await _primary.DeleteAsync(objectKey, CancellationToken.None);
             throw;
         }
     }
