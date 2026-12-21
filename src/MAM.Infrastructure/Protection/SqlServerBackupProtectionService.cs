@@ -189,16 +189,37 @@ SELECT @@ROWCOUNT;", connection) { CommandTimeout = _connections.CommandTimeoutS
         return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
     }
 
+    public async Task RenewLeaseAsync(BackupJobLease lease, string workerId, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await _connections.OpenAsync(cancellationToken);
+        await using var command = new SqlCommand(@"
+UPDATE dbo.MamBackupJob SET LeaseExpiresAtUtc=DATEADD(second,@seconds,SYSUTCDATETIME()),
+ LastHeartbeatAtUtc=SYSUTCDATETIME(),UpdatedAtUtc=SYSUTCDATETIME()
+WHERE JobId=@jobId AND State=1 AND LeaseOwner=@worker AND AttemptCount=@attempt
+ AND LeaseExpiresAtUtc>SYSUTCDATETIME();", connection) { CommandTimeout = _connections.CommandTimeoutSeconds };
+        command.Parameters.AddWithValue("@seconds", Math.Max(15, _settings.Jobs.LeaseSeconds));
+        command.Parameters.AddWithValue("@jobId", lease.JobId);
+        command.Parameters.AddWithValue("@attempt", lease.AttemptCount);
+        command.Parameters.AddWithValue("@worker", workerId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Backup lease is no longer owned by this execution.");
+    }
+
     private async Task CompleteAsync(BackupJobLease lease, string workerId, CancellationToken cancellationToken)
     {
         await using var connection = await _connections.OpenAsync(cancellationToken);
         await using var command = new SqlCommand(@"
 SET XACT_ABORT ON; BEGIN TRANSACTION;
+IF NOT EXISTS (SELECT 1 FROM dbo.MamBackupJob WITH (UPDLOCK,HOLDLOCK)
+ WHERE JobId=@jobId AND AssetId=@assetId AND State=1 AND LeaseOwner=@worker
+ AND AttemptCount=@attempt AND LeaseExpiresAtUtc>SYSUTCDATETIME())
+ THROW 51001, 'Backup lease ownership lost.', 1;
 UPDATE dbo.MamBackupProtection SET State=1,AttemptCount=AttemptCount+1,LastAttemptAtUtc=SYSUTCDATETIME(),VerifiedAtUtc=SYSUTCDATETIME(),LastIntegrityCheckAtUtc=SYSUTCDATETIME(),LastError=NULL,UpdatedAtUtc=SYSUTCDATETIME() WHERE AssetId=@assetId;
 UPDATE dbo.MamBackupJob SET State=2,LeaseOwner=NULL,LeaseExpiresAtUtc=NULL,LastHeartbeatAtUtc=SYSUTCDATETIME(),LastError=NULL,UpdatedAtUtc=SYSUTCDATETIME() WHERE JobId=@jobId AND LeaseOwner=@worker;
 COMMIT TRANSACTION;", connection) { CommandTimeout = _connections.CommandTimeoutSeconds };
         command.Parameters.AddWithValue("@assetId", lease.AssetId);
         command.Parameters.AddWithValue("@jobId", lease.JobId);
+        command.Parameters.AddWithValue("@attempt", lease.AttemptCount);
         command.Parameters.AddWithValue("@worker", workerId);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -210,6 +231,10 @@ COMMIT TRANSACTION;", connection) { CommandTimeout = _connections.CommandTimeout
         await using var connection = await _connections.OpenAsync(cancellationToken);
         await using var command = new SqlCommand(@"
 SET XACT_ABORT ON; BEGIN TRANSACTION;
+IF NOT EXISTS (SELECT 1 FROM dbo.MamBackupJob WITH (UPDLOCK,HOLDLOCK)
+ WHERE JobId=@jobId AND AssetId=@assetId AND State=1 AND LeaseOwner=@worker
+ AND AttemptCount=@attempt AND LeaseExpiresAtUtc>SYSUTCDATETIME())
+ THROW 51001, 'Backup lease ownership lost.', 1;
 UPDATE dbo.MamBackupProtection SET State=@state,AttemptCount=AttemptCount+1,LastAttemptAtUtc=SYSUTCDATETIME(),VerifiedAtUtc=NULL,LastError=@error,UpdatedAtUtc=SYSUTCDATETIME() WHERE AssetId=@assetId;
 UPDATE dbo.MamBackupJob SET State=CASE WHEN @retry=1 THEN 0 ELSE 3 END,AvailableAtUtc=CASE WHEN @retry=1 THEN DATEADD(second,@backoff,SYSUTCDATETIME()) ELSE AvailableAtUtc END,LeaseOwner=NULL,LeaseExpiresAtUtc=NULL,LastError=@error,UpdatedAtUtc=SYSUTCDATETIME() WHERE JobId=@jobId AND LeaseOwner=@worker;
 COMMIT TRANSACTION;", connection) { CommandTimeout = _connections.CommandTimeoutSeconds };
@@ -217,6 +242,7 @@ COMMIT TRANSACTION;", connection) { CommandTimeout = _connections.CommandTimeout
         command.Parameters.AddWithValue("@error", error);
         command.Parameters.AddWithValue("@assetId", lease.AssetId);
         command.Parameters.AddWithValue("@jobId", lease.JobId);
+        command.Parameters.AddWithValue("@attempt", lease.AttemptCount);
         command.Parameters.AddWithValue("@worker", workerId);
         command.Parameters.AddWithValue("@retry", retry);
         command.Parameters.AddWithValue("@backoff", backoff);
