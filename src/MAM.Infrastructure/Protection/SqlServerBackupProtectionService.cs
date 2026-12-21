@@ -72,6 +72,38 @@ WHERE (@after IS NULL OR o.AssetId>@after) ORDER BY o.AssetId;", connection) { C
         return result;
     }
 
+    public async Task<bool> RestoreMissingOriginalAsync(Guid assetId, string actor, CancellationToken token = default)
+    {
+        await using var connection = await _connections.OpenAsync(token);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, token);
+        await using var command = new SqlCommand(@"
+SELECT o.StorageTargetId,o.ObjectKey,o.Length,o.Sha256,p.BackupTargetId,p.BackupObjectKey
+FROM dbo.MamMediaOriginal o WITH (UPDLOCK,HOLDLOCK)
+JOIN dbo.MamBackupProtection p WITH (UPDLOCK,HOLDLOCK) ON p.AssetId=o.AssetId
+WHERE o.AssetId=@id
+AND NOT EXISTS (SELECT 1 FROM dbo.MamProcessingJob WITH (UPDLOCK,HOLDLOCK) WHERE AssetId=@id AND State=1)
+AND NOT EXISTS (SELECT 1 FROM dbo.MamBackupJob WITH (UPDLOCK,HOLDLOCK) WHERE AssetId=@id AND State=1);", connection, transaction) { CommandTimeout = _connections.CommandTimeoutSeconds };
+        command.Parameters.AddWithValue("@id",assetId);
+        string primaryTarget,primaryKey,sha,backupTarget,backupKey;
+        long length;
+        await using (var reader = await command.ExecuteReaderAsync(token))
+        {
+            if (!await reader.ReadAsync(token)) return false;
+            primaryTarget=reader.GetString(0); primaryKey=reader.GetString(1); length=reader.GetInt64(2);
+            sha=reader.GetString(3); backupTarget=reader.GetString(4); backupKey=reader.GetString(5);
+        }
+        if (await VerifyLocationAsync(_primary,primaryTarget,primaryKey,length,sha,token) != "missing" ||
+            await VerifyLocationAsync(_backup,backupTarget,backupKey,length,sha,token) != "verified") return false;
+        if (!(await _primary.GetHealthAsync(token)).IsReady) return false;
+        await using (var source = await _backup.OpenReadAsync(backupKey,token))
+            await _primary.WriteAsync(primaryKey,source,sha,token);
+        if (await VerifyLocationAsync(_primary,primaryTarget,primaryKey,length,sha,token) != "verified")
+            throw new InvalidDataException("Restored original failed independent verification.");
+        await transaction.CommitAsync(token);
+        await AuditAsync(assetId,actor,"storage.original.restored","Success","Missing original restored from verified backup; protection state unchanged.",CancellationToken.None);
+        return true;
+    }
+
     private static async Task<string> VerifyLocationAsync(IStorageObjectStore store, string? target, string? key, long length, string sha, CancellationToken token)
     {
         if (target is null || key is null) return "not_registered";
