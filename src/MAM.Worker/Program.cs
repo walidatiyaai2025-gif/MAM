@@ -259,7 +259,28 @@ async Task<bool> ProcessLeasedJobAsync(ProcessingJobSnapshot job)
             if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.Inspect, StringComparison.OrdinalIgnoreCase))
                 await IndexDetectedMetadataAsync(job.AssetId, processing, discovery);
             if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.ImagePreview, StringComparison.OrdinalIgnoreCase))
-                await QueueOrRetryAsync(job.AssetId, BuiltInProcessingProfiles.VisualIndex, processing, workerId);
+                {
+                try
+                {
+                    await QueueOrRetryAsync(job.AssetId, BuiltInProcessingProfiles.VisualIndex, processing, workerId);
+                }
+                catch (ProcessingRequestException ex) when (ex.StatusCode == 415 && ex.Code == "visual_index_media_type_not_supported")
+                {
+                    // A legacy preview job may refer to a non-image original.
+                    // The preview already completed; preserve its result and do not
+                    // bypass the authoritative original-media compatibility check.
+                    runtimeInspector.Write(new RuntimeDiagnosticEvent(
+                        "Information", "visual-index-followup-skipped",
+                        "Original media is not eligible for asset-level visual indexing.",
+                        CorrelationId: correlationId,
+                        Metadata: new Dictionary<string, string?>
+                        {
+                            ["assetId"] = job.AssetId.ToString("D"),
+                            ["jobId"] = job.JobId.ToString("D"),
+                            ["reason"] = ex.Code
+                        }));
+                }
+            }
         }
         Console.WriteLine(JsonSerializer.Serialize(new { eventName = "completed", correlationId, job.JobId, job.AssetId, job.ProfileId, workerId }));
         return true;
