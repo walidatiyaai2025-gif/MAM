@@ -158,7 +158,32 @@ do
 
             try
             {
-                var result = await protection.ExecuteAsync(backup, workerId);
+                using var backupExecution = new CancellationTokenSource();
+                using var backupTimer = new PeriodicTimer(TimeSpan.FromSeconds(Math.Min(Math.Max(1, settings.Jobs.HeartbeatSeconds), Math.Max(1, Math.Max(15, settings.Jobs.LeaseSeconds) / 3))));
+                var backupHeartbeat = Task.Run(async () =>
+                {
+                    try
+                    {
+                        while (await backupTimer.WaitForNextTickAsync(backupExecution.Token))
+                            await protection.RenewLeaseAsync(backup, workerId, backupExecution.Token);
+                    }
+                    catch (OperationCanceledException) when (backupExecution.IsCancellationRequested) { }
+                    catch
+                    {
+                        backupExecution.Cancel();
+                        throw;
+                    }
+                });
+                MAM.Application.Protection.BackupProtectionRecord result;
+                try
+                {
+                    result = await protection.ExecuteAsync(backup, workerId, backupExecution.Token);
+                }
+                finally
+                {
+                    backupExecution.Cancel();
+                    await backupHeartbeat;
+                }
                 Console.WriteLine(JsonSerializer.Serialize(new { eventName = "backup-finished", correlationId, backup.JobId, backup.AssetId, result.State, result.VerifiedAtUtc, workerId }));
                 if (once && result.State != MAM.Application.Protection.BackupProtectionState.Protected)
                 {
