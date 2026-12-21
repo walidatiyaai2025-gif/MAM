@@ -93,7 +93,8 @@ try
         "Concurrent profile results must not race on first technical/discovery metadata insert.");
     Check(workerProgram.Contains("RunWithLeaseHeartbeatAsync", StringComparison.Ordinal),
         "Worker must keep every leased processing job alive during long-running stages.");
-    Check(workerProgram.Contains("catch (SqlException ex)", StringComparison.Ordinal) &&
+    Check(workerProgram.Contains("ex is SqlException or TimeoutException", StringComparison.Ordinal) &&
+          workerProgram.Contains("InvalidOperationException { InnerException: SqlException or TimeoutException }", StringComparison.Ordinal) &&
           workerProgram.Contains("worker-sql-cycle-failed", StringComparison.Ordinal) &&
           workerProgram.Contains("consecutiveLeaseFailures", StringComparison.Ordinal) &&
           workerProgram.Contains("await Task.Delay(TimeSpan.FromSeconds(backoffSeconds))", StringComparison.Ordinal),
