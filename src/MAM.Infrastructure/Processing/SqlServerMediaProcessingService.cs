@@ -127,6 +127,10 @@ public sealed class SqlServerMediaProcessingService : IMediaProcessingService
                 UPDATE dbo.MamProcessingJob SET State=0,LeaseOwner=NULL,LeaseExpiresAtUtc=NULL,LastHeartbeatAtUtc=NULL,
                     LastError=N'Recovered stale processing lease.',UpdatedAtUtc=@Now
                 WHERE State=1 AND LeaseExpiresAtUtc < @Now AND AttemptCount < @MaxAttempts;
+                UPDATE dbo.MamProcessingJob SET State=3,LeaseOwner=NULL,LeaseExpiresAtUtc=NULL,LastHeartbeatAtUtc=NULL,
+                    LastError=N'Processing attempt limit exhausted; no active lease remains.',CompletedAtUtc=@Now,UpdatedAtUtc=@Now
+                WHERE AttemptCount >= @MaxAttempts
+                  AND (State=0 OR (State=1 AND LeaseExpiresAtUtc < @Now));
                 """;
             await using var recover = new SqlCommand(recoverSql, connection, transaction) { CommandTimeout = _connections.CommandTimeoutSeconds };
             recover.Parameters.AddWithValue("@Now", now);
