@@ -88,6 +88,7 @@ Console.WriteLine(JsonSerializer.Serialize(new { service = "MAM.Worker", phase =
 // Keep the worker alive when a transient SQL error prevents leasing the next job.
 // A lease cannot be assumed acquired until LeaseNextAsync has committed successfully.
 var consecutiveLeaseFailures = 0;
+var nextBackupDiscoveryUtc = DateTimeOffset.MinValue;
 do
 {
     try
@@ -133,8 +134,14 @@ do
 
     if (!processingOnly)
     {
-        var queued = await protection.QueueEligibleOriginalsAsync();
-        if (queued > 0) Console.WriteLine(JsonSerializer.Serialize(new { eventName = "backup-queued", correlationId = Guid.NewGuid().ToString("N"), count = queued, workerId }));
+        // Discovery scans the catalog; leasing existing backup jobs must not
+        // repeat that scan for every processing cycle.
+        if (once || DateTimeOffset.UtcNow >= nextBackupDiscoveryUtc)
+        {
+            var queued = await protection.QueueEligibleOriginalsAsync();
+            nextBackupDiscoveryUtc = DateTimeOffset.UtcNow.AddSeconds(15);
+            if (queued > 0) Console.WriteLine(JsonSerializer.Serialize(new { eventName = "backup-queued", correlationId = Guid.NewGuid().ToString("N"), count = queued, workerId }));
+        }
 
         var backup = await protection.LeaseNextAsync(workerId);
         if (backup is not null)
