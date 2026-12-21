@@ -45,6 +45,14 @@
         <div class="card"><h3>${arabic ? 'صحة التخزين' : 'Storage health'}</h3>${healthState}<p><strong>Primary:</strong> ${esc(health.primaryTargetId)}<br><strong>Backup:</strong> ${esc(health.backupTargetId)}</p></div>
         <div class="card"><h3>${arabic ? 'عمليات الحماية' : 'Protection actions'}</h3><div class="toolbar"><button id="p06Queue" class="action">${arabic ? 'إضافة النسخ المعلقة' : 'Queue pending copies'}</button><button id="p06Recheck" class="action">${arabic ? 'إعادة فحص السلامة' : 'Queue integrity recheck'}</button></div><div id="p06ActionState" aria-live="polite"></div></div>
         <div class="card"><h3>${arabic ? 'حماية أصل محدد' : 'Asset protection lookup'}</h3><div class="toolbar"><input id="p06AssetId" placeholder="${arabic ? 'معرّف الأصل GUID' : 'Asset GUID'}" aria-label="${arabic ? 'معرّف الأصل' : 'Asset ID'}"/><button id="p06Lookup" class="action">${arabic ? 'عرض حماية الأصل' : 'View asset protection'}</button></div><div id="p06AssetState" aria-live="polite"></div></div>`;
+      const reconciliation = document.createElement('section');
+      reconciliation.className = 'card';
+      reconciliation.innerHTML = `<h3>${arabic ? 'مطابقة التخزين واستعادة الأصول' : 'Storage reconciliation and recovery'}</h3>
+        <p>${arabic ? 'فحص للقراءة فقط، والاستعادة من نسخة احتياطية سليمة بعد التأكيد.' : 'Read-only verification; restore from a verified backup only after confirmation.'}</p>
+        <div class="toolbar"><button class="action" id="p06Scan">${arabic ? 'بدء الفحص' : 'Start scan'}</button><button class="action" id="p06Next" disabled>${arabic ? 'الدفعة التالية' : 'Next batch'}</button></div>
+        <div id="p06ReconResults" aria-live="polite"></div>`;
+      content.appendChild(reconciliation);
+      bindReconciliation(reconciliation);
       bindAdminActions();
     } catch (error) {
       if (route !== 'protection' || languageAtRequest !== arabic) return;
@@ -57,6 +65,58 @@
           : (arabic ? 'تعذر الوصول إلى خدمة الحماية المركزية.' : 'The Central API protection service is unreachable.');
       content.innerHTML = `${lead(arabic ? 'حماية النسخة الاحتياطية' : 'Backup Protection', detail, 'P06 · CENTRAL API')}<div class="card">${protectionState(kind, heading, detail)}</div>`;
     }
+  }
+
+  function bindReconciliation(panel) {
+    const scan = panel.querySelector('#p06Scan');
+    const next = panel.querySelector('#p06Next');
+    const host = panel.querySelector('#p06ReconResults');
+    let cursor = null, busy = false, hasNext = false;
+    const labels = { verified:'سليم', missing:'مفقود', target_mismatch:'هوية تخزين مختلفة', checksum_or_length_mismatch:'اختلاف البصمة أو الحجم', unreadable:'تعذر القراءة', not_registered:'غير مسجل' };
+    const label = value => arabic ? (labels[value] || value) : value;
+    async function load(reset) {
+      if (busy) return;
+      busy = true; scan.disabled = next.disabled = true;
+      if (reset) cursor = null;
+      host.textContent = arabic ? 'جاري التحقق من الملفات…' : 'Verifying files…';
+      try {
+        const rows = await request('/client-api/protection/reconciliation?limit=20' + (cursor ? '&after=' + encodeURIComponent(cursor) : ''));
+        if (!panel.isConnected) return;
+        host.replaceChildren();
+        hasNext = rows.length === 20;
+        if (rows.length) cursor = rows[rows.length-1].assetId;
+        if (!rows.length) host.textContent = arabic ? 'لا توجد ملفات أخرى.' : 'No more files.';
+        for (const row of rows) {
+          const line = document.createElement('div');
+          line.className = 'toolbar';
+          const info = document.createElement('span');
+          info.textContent = row.assetId + ' · Primary: ' + label(row.primaryStatus) + ' · Backup: ' + label(row.backupStatus);
+          line.appendChild(info);
+          if (row.verifiedBackupRecoveryCandidate) {
+            const restore = document.createElement('button');
+            restore.className = 'action';
+            restore.textContent = arabic ? 'استعادة الأصل' : 'Restore original';
+            restore.addEventListener('click', async () => {
+              if (busy || !window.confirm(arabic ? 'استعادة الأصل المفقود من النسخة الاحتياطية السليمة؟' : 'Restore the missing original from the verified backup?')) return;
+              busy = true; scan.disabled = next.disabled = restore.disabled = true;
+              try {
+                await request('/client-api/protection/reconciliation/' + encodeURIComponent(row.assetId) + '/restore', {method:'POST'});
+                info.textContent += arabic ? ' · تمت الاستعادة' : ' · Restored';
+              } catch (error) {
+                info.textContent += arabic ? ' · لم تتم الاستعادة، أعد الفحص' : ' · Restore not confirmed; scan again';
+              } finally { busy = false; scan.disabled = false; next.disabled = !hasNext; }
+            });
+            line.appendChild(restore);
+          }
+          host.appendChild(line);
+        }
+      } catch (error) {
+        hasNext = false;
+        host.textContent = arabic ? 'تعذر الفحص أو لا توجد صلاحية.' : 'Scan failed or permission denied.';
+      } finally { busy = false; scan.disabled = false; next.disabled = !hasNext; }
+    }
+    scan.addEventListener('click', () => void load(true));
+    next.addEventListener('click', () => void load(false));
   }
 
   function bindAdminActions() {
