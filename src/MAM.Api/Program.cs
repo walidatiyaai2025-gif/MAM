@@ -582,6 +582,18 @@ api.MapGet("/processing/assets/{assetId:guid}/derivatives", async (Guid assetId,
 api.MapGet("/processing/assets/{assetId:guid}/derivatives/{derivativeId:guid}/content", async (Guid assetId,Guid derivativeId,IMediaProcessingService processing,CancellationToken cancellationToken)=>{try{var payload=await processing.OpenDerivativeAsync(assetId,derivativeId,cancellationToken);return payload is null?Results.NotFound():Results.Stream(payload.Content,payload.ContentType,fileDownloadName:payload.FileName,enableRangeProcessing:true);}catch(ProcessingRequestException ex){return ProcessingFailure(ex);}}).RequireAuthorization(MamSecurity.CatalogReadPolicy);
 api.MapGet("/processing/assets/{assetId:guid}/preview/original", async (Guid assetId,IMediaProcessingService processing,CancellationToken cancellationToken)=>{try{var payload=await processing.OpenOriginalPreviewAsync(assetId,cancellationToken);return payload is null?Results.NotFound():Results.Stream(payload.Content,payload.ContentType,fileDownloadName:payload.FileName,enableRangeProcessing:true);}catch(ProcessingRequestException ex){return ProcessingFailure(ex);}}).RequireAuthorization(MamSecurity.CatalogReadPolicy);
 
+api.MapGet("/protection/reconciliation", async (Guid? after, int? limit, IBackupProtectionService protection, CancellationToken token) =>
+{
+    if (protection is not SqlServerBackupProtectionService sql) return Results.StatusCode(503);
+    return Results.Ok(await sql.ReconcileAsync(after, limit ?? 20, token));
+}).RequireAuthorization(MamSecurity.AdministrationPolicy);
+api.MapPost("/protection/reconciliation/{assetId:guid}/restore", async (Guid assetId, System.Security.Claims.ClaimsPrincipal principal, IBackupProtectionService protection, CancellationToken token) =>
+{
+    if (protection is not SqlServerBackupProtectionService sql) return Results.StatusCode(503);
+    return await sql.RestoreMissingOriginalAsync(assetId, principal.Identity?.Name ?? "unknown", token)
+        ? Results.Ok(new { restored = true, assetId })
+        : Results.Conflict(new { error = "storage_restore_not_eligible" });
+}).RequireAuthorization(MamSecurity.AdministrationPolicy).RequireAuthorization(MamSecurity.CatalogDeletePolicy);
 api.MapGet("/protection/summary", async (IBackupProtectionService protection,CancellationToken cancellationToken)=>Results.Ok(await protection.GetSummaryAsync(cancellationToken))).RequireAuthorization(MamSecurity.CatalogReadPolicy);
 api.MapGet("/protection/assets/{assetId:guid}", async (Guid assetId,IBackupProtectionService protection,CancellationToken cancellationToken)=>{var record=await protection.GetAsync(assetId,cancellationToken);return record is null?Results.NotFound():Results.Ok(record);}).RequireAuthorization(MamSecurity.CatalogReadPolicy);
 api.MapPost("/protection/queue", async (IBackupProtectionService protection,CancellationToken cancellationToken)=>Results.Ok(new{queued=await protection.QueueEligibleOriginalsAsync(cancellationToken)})).RequireAuthorization(MamSecurity.AdministrationPolicy);
