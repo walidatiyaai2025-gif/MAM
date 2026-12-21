@@ -95,6 +95,13 @@ primary_path=$(find "$PWD" -type f -path "*/.mam-dev/primary/$object_key" -print
 [[ "$(stat -c %s "$primary_path")" == "$large_size" ]] || { echo "FAIL: Primary original size mismatch." >&2; exit 1; }
 [[ "$(sha256sum "$primary_path" | awk '{print $1}')" == "$large_sha" ]] || { echo "FAIL: Primary original SHA mismatch." >&2; exit 1; }
 
+# Replay finalize after a lost response/API restart; the committed original must remain unchanged.
+stop_api
+start_api "$work/api-finalize-replay.log"
+replayed=$(curl --fail --silent -X POST -H 'X-MAM-Dev-User: editor' -H 'X-MAM-Client: WindowsDesktop' "$api_url/api/v1/uploads/sessions/$session_id/finalize")
+python3 -c 'import json,sys; a,b=map(json.loads,sys.argv[1:]); assert all(a[k]==b[k] for k in ("assetId","primaryObjectKey","sha256","length"))' "$finalized" "$replayed"
+[[ "$(sha256sum "$primary_path" | awk '{print $1}')" == "$large_sha" ]]
+echo 'PASS: completed finalize replay after API restart preserved the original.'
 catalog=$(curl --fail --silent -H 'X-MAM-Dev-User: viewer' -H 'X-MAM-Client: WebPortal' "$api_url/api/v1/catalog/assets")
 python3 -c 'import json,sys; aid=sys.argv[1]; data=json.load(sys.stdin); assert any(str(x["id"])==aid and x["title"]=="P03 Windows Resumable Asset" for x in data)' "$asset_id" <<<"$catalog"
 
