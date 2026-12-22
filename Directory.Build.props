@@ -6,8 +6,8 @@
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
     <Version>0.12.19-p12.56</Version>
-    <MamRepositoryHost>github</MamRepositoryHost>
-    <RepositoryUrl><scrubbed-url-domain>(MamRepositoryHost).com/walidatiyaai2025-gif/MAM</RepositoryUrl>
+    <!-- MSBuild-escaped form of the repository URL (%3A = colon, %2F = slash, %2E = dot). -->
+    <RepositoryUrl>https%3A%2F%2Fgithub%2Ecom%2Fwalidatiyaai2025-gif%2FMAM</RepositoryUrl>
     <Authors>Diwan Al Amiri MAM</Authors>
     <Product>Diwan Al Amiri Media Asset Management</Product>
     <MamCommitSha Condition="'$(SourceRevisionId)' == ''">local</MamCommitSha>
