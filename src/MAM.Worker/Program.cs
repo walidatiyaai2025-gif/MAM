@@ -88,6 +88,7 @@ Console.WriteLine(JsonSerializer.Serialize(new { service = "MAM.Worker", phase =
 // Keep the worker alive when a transient SQL error prevents leasing the next job.
 // A lease cannot be assumed acquired until LeaseNextAsync has committed successfully.
 var consecutiveLeaseFailures = 0;
+var nextBackupDiscoveryUtc = DateTimeOffset.MinValue;
 do
 {
     try
@@ -133,8 +134,14 @@ do
 
     if (!processingOnly)
     {
-        var queued = await protection.QueueEligibleOriginalsAsync();
-        if (queued > 0) Console.WriteLine(JsonSerializer.Serialize(new { eventName = "backup-queued", correlationId = Guid.NewGuid().ToString("N"), count = queued, workerId }));
+        // Discovery scans the catalog; leasing existing backup jobs must not
+        // repeat that scan for every processing cycle.
+        if (once || DateTimeOffset.UtcNow >= nextBackupDiscoveryUtc)
+        {
+            var queued = await protection.QueueEligibleOriginalsAsync();
+            nextBackupDiscoveryUtc = DateTimeOffset.UtcNow.AddSeconds(15);
+            if (queued > 0) Console.WriteLine(JsonSerializer.Serialize(new { eventName = "backup-queued", correlationId = Guid.NewGuid().ToString("N"), count = queued, workerId }));
+        }
 
         var backup = await protection.LeaseNextAsync(workerId);
         if (backup is not null)
@@ -151,7 +158,32 @@ do
 
             try
             {
-                var result = await protection.ExecuteAsync(backup, workerId);
+                using var backupExecution = new CancellationTokenSource();
+                using var backupTimer = new PeriodicTimer(TimeSpan.FromSeconds(Math.Min(Math.Max(1, settings.Jobs.HeartbeatSeconds), Math.Max(1, Math.Max(15, settings.Jobs.LeaseSeconds) / 3))));
+                var backupHeartbeat = Task.Run(async () =>
+                {
+                    try
+                    {
+                        while (await backupTimer.WaitForNextTickAsync(backupExecution.Token))
+                            await protection.RenewLeaseAsync(backup, workerId, backupExecution.Token);
+                    }
+                    catch (OperationCanceledException) when (backupExecution.IsCancellationRequested) { }
+                    catch
+                    {
+                        backupExecution.Cancel();
+                        throw;
+                    }
+                });
+                MAM.Application.Protection.BackupProtectionRecord result;
+                try
+                {
+                    result = await protection.ExecuteAsync(backup, workerId, backupExecution.Token);
+                }
+                finally
+                {
+                    backupExecution.Cancel();
+                    await backupHeartbeat;
+                }
                 Console.WriteLine(JsonSerializer.Serialize(new { eventName = "backup-finished", correlationId, backup.JobId, backup.AssetId, result.State, result.VerifiedAtUtc, workerId }));
                 if (once && result.State != MAM.Application.Protection.BackupProtectionState.Protected)
                 {
@@ -185,8 +217,10 @@ do
     if (!didWork) await Task.Delay(1000);
     consecutiveLeaseFailures = 0;
     }
-    catch (SqlException ex)
+    catch (Exception ex) when (ex is SqlException or TimeoutException ||
+                               ex is InvalidOperationException { InnerException: SqlException or TimeoutException })
     {
+        var sqlErrorNumber = (ex as SqlException ?? ex.InnerException as SqlException)?.Number;
         // SQL timeout/deadlock/connection loss must not terminate the entire worker.
         // Never change a job's state here: the database lease is authoritative.
         consecutiveLeaseFailures = Math.Min(30, consecutiveLeaseFailures + 1);
@@ -197,7 +231,7 @@ do
             ex.ToString(), correlationId,
             Metadata: new Dictionary<string, string?>
             {
-                ["sqlErrorNumber"] = ex.Number.ToString(),
+                ["sqlErrorNumber"] = sqlErrorNumber?.ToString(),
                 ["consecutiveFailures"] = consecutiveLeaseFailures.ToString(),
                 ["backoffSeconds"] = backoffSeconds.ToString(),
                 ["workerId"] = workerId
@@ -205,7 +239,7 @@ do
         Console.Error.WriteLine(JsonSerializer.Serialize(new
         {
             eventName = "worker-sql-cycle-failed", correlationId, workerId,
-            error = ex.GetType().Name, sqlErrorNumber = ex.Number, backoffSeconds
+            error = ex.GetType().Name, sqlErrorNumber, backoffSeconds
         }));
         if (once) { Environment.ExitCode = 7; return; }
         await Task.Delay(TimeSpan.FromSeconds(backoffSeconds));
@@ -257,7 +291,28 @@ async Task<bool> ProcessLeasedJobAsync(ProcessingJobSnapshot job)
             if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.Inspect, StringComparison.OrdinalIgnoreCase))
                 await IndexDetectedMetadataAsync(job.AssetId, processing, discovery);
             if (string.Equals(job.ProfileId, BuiltInProcessingProfiles.ImagePreview, StringComparison.OrdinalIgnoreCase))
-                await QueueOrRetryAsync(job.AssetId, BuiltInProcessingProfiles.VisualIndex, processing, workerId);
+                {
+                try
+                {
+                    await QueueOrRetryAsync(job.AssetId, BuiltInProcessingProfiles.VisualIndex, processing, workerId);
+                }
+                catch (ProcessingRequestException ex) when (ex.StatusCode == 415 && ex.Code == "visual_index_media_type_not_supported")
+                {
+                    // A legacy preview job may refer to a non-image original.
+                    // The preview already completed; preserve its result and do not
+                    // bypass the authoritative original-media compatibility check.
+                    runtimeInspector.Write(new RuntimeDiagnosticEvent(
+                        "Information", "visual-index-followup-skipped",
+                        "Original media is not eligible for asset-level visual indexing.",
+                        CorrelationId: correlationId,
+                        Metadata: new Dictionary<string, string?>
+                        {
+                            ["assetId"] = job.AssetId.ToString("D"),
+                            ["jobId"] = job.JobId.ToString("D"),
+                            ["reason"] = ex.Code
+                        }));
+                }
+            }
         }
         Console.WriteLine(JsonSerializer.Serialize(new { eventName = "completed", correlationId, job.JobId, job.AssetId, job.ProfileId, workerId }));
         return true;

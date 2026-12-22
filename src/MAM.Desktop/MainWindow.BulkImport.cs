@@ -288,7 +288,15 @@ public partial class MainWindow
         string root,
         Action<int, int, string>? progress = null)
     {
-        var paths = await Task.Run(() => Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).ToArray());
+        var paths = await Task.Run(() => Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Take(5001).ToArray());
+        if (paths.Length > 5000)
+        {
+            var detail = _arabic
+                ? "يحتوي المجلد على أكثر من ٥٠٠٠ ملف. قسّمه إلى مجلدات بحد أقصى ٥٠٠٠ ملف. لم يبدأ رفع الملفات."
+                : "The folder contains more than 5,000 files. Split it into folders of at most 5,000 files. No upload has started.";
+            System.Windows.MessageBox.Show(detail, "MAM", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+            throw new InvalidOperationException(detail);
+        }
         var result = new Dictionary<string, BulkLocalFile>(StringComparer.OrdinalIgnoreCase);
         for (var index = 0; index < paths.Length; index++)
         {

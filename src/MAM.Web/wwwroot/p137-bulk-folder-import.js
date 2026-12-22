@@ -176,6 +176,22 @@ function bind(){
 }
 
 function selectFiles(fileList){
+  if((fileList?.length||0)>5000){
+    const detail=t('This folder contains more than 5,000 files. Split it into smaller folders of at most 5,000 files each. No files were uploaded.','يحتوي هذا المجلد على أكثر من ٥٠٠٠ ملف. قسّمه إلى مجلدات أصغر بحد أقصى ٥٠٠٠ ملف لكل مجلد. لم يتم رفع أي ملفات.');
+    stateModel.files.clear();
+    stateModel.rootName='';
+    stateModel.scan=null;
+    stateModel.session=null;
+    const input=document.getElementById('p137FolderInput');
+    if(input)input.value='';
+    const name=document.getElementById('p137FolderName');
+    if(name)name.textContent=t('Choose a folder','اختر مجلدًا');
+    renderEmptyMetrics();
+    setStatus(detail,'error');
+    updateButtons();
+    window.alert(detail);
+    return;
+  }
   const files=[...(fileList||[])];
   stateModel.files.clear();
   stateModel.session=null;

@@ -57,7 +57,8 @@ public static class P12AssetDeletionEndpoints
                 }
 
                 await using var connection = await connections.OpenAsync(cancellationToken);
-                var snapshot = await ReadSnapshotAsync(connection, assetId, cancellationToken);
+                await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+                var snapshot = await ReadSnapshotAsync(connection, transaction, assetId, cancellationToken);
                 if (snapshot is null)
                 {
                     return Results.NotFound(new
@@ -100,6 +101,11 @@ public static class P12AssetDeletionEndpoints
                         else staged.Add(stagedItem);
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                    RestoreStaged(staged, logger, correlationId);
+                    throw;
+                }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
                 {
                     RestoreStaged(staged, logger, correlationId);
@@ -113,7 +119,6 @@ public static class P12AssetDeletionEndpoints
                     }, statusCode: StatusCodes.Status409Conflict);
                 }
 
-                await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
                 try
                 {
                     const string deleteSql = """
@@ -241,18 +246,18 @@ public static class P12AssetDeletionEndpoints
         }).RequireAuthorization(MamSecurity.CatalogDeletePolicy);
     }
 
-    private static async Task<DeleteSnapshot?> ReadSnapshotAsync(SqlConnection connection, Guid assetId, CancellationToken cancellationToken)
+    private static async Task<DeleteSnapshot?> ReadSnapshotAsync(SqlConnection connection, SqlTransaction transaction, Guid assetId, CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT Title FROM dbo.MediaAsset WHERE AssetId=@AssetId;
-            SELECT COUNT(*) FROM dbo.MamProcessingJob WHERE AssetId=@AssetId AND State IN (0,1);
-            SELECT COUNT(*) FROM dbo.MamBackupJob WHERE AssetId=@AssetId AND State IN (0,1);
+            SELECT Title FROM dbo.MediaAsset WITH (UPDLOCK,HOLDLOCK) WHERE AssetId=@AssetId;
+            SELECT COUNT(*) FROM dbo.MamProcessingJob WITH (UPDLOCK,HOLDLOCK) WHERE AssetId=@AssetId AND State IN (0,1);
+            SELECT COUNT(*) FROM dbo.MamBackupJob WITH (UPDLOCK,HOLDLOCK) WHERE AssetId=@AssetId AND State IN (0,1);
             SELECT ObjectKey FROM dbo.MamMediaOriginal WHERE AssetId=@AssetId;
             SELECT ObjectKey FROM dbo.MamMediaDerivative WHERE AssetId=@AssetId;
             SELECT ThumbnailObjectKey FROM dbo.MamVisualSegment WHERE AssetId=@AssetId AND ThumbnailObjectKey IS NOT NULL;
             SELECT BackupObjectKey FROM dbo.MamBackupProtection WHERE AssetId=@AssetId;
             """;
-        await using var command = new SqlCommand(sql, connection);
+        await using var command = new SqlCommand(sql, connection, transaction);
         command.Parameters.Add("@AssetId", SqlDbType.UniqueIdentifier).Value = assetId;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
 

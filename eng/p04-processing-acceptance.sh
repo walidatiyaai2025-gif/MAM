@@ -272,4 +272,22 @@ web_pid=""
 audit=$(curl --fail --silent -H 'X-MAM-Dev-User: admin' "$api_url/api/v1/audit/recent?limit=100")
 python3 -c 'import json,sys;a={x["action"] for x in json.load(sys.stdin)};assert "processing.job.queued" in a and "processing.job.completed" in a and "processing.job.failed" in a and "processing.job.retry" in a' <<<"$audit"
 
+# Force a previously retried low-priority job to age beyond the fairness threshold.
+# Only the ephemeral CI database is touched; the actual Worker must select it.
+sqlcmd_path=$(docker exec mam-p02-sql sh -c 'if test -x /opt/mssql-tools18/bin/sqlcmd; then echo /opt/mssql-tools18/bin/sqlcmd; else echo /opt/mssql-tools/bin/sqlcmd; fi')
+python3 -c 'import sys,uuid; uuid.UUID(sys.argv[1])' "$bad_job"
+docker exec -e SQLCMDPASSWORD="$MAM_SQL_TEST_PASSWORD" mam-p02-sql "$sqlcmd_path" -S localhost -U sa -C -b -d MamP02Ci -Q "UPDATE dbo.MamProcessingJob SET CreatedAtUtc=DATEADD(day,-1,SYSUTCDATETIME()) WHERE JobId='$bad_job' AND State=0; IF @@ROWCOUNT<>1 THROW 51000,'Expected queued fairness fixture',1;"
+# A fresh higher-priority inspect competes against the aged preview.
+fresh=$(enqueue "$audio_asset" inspect-v1)
+python3 -c 'import json,sys; assert json.load(sys.stdin)["state"]==0' <<<"$fresh"
+set +e
+MAM_WORKER_ID=p04-fairness-worker dotnet run --project src/MAM.Worker/MAM.Worker.csproj --configuration Release --no-build -- --crash-after-lease >"$work/worker-fairness.log" 2>&1
+fairness_code=$?
+set -e
+[[ "$fairness_code" == 86 ]] || { cat "$work/worker-fairness.log"; exit 1; }
+fairness_jobs=$(curl --fail --silent -H 'X-MAM-Dev-User: viewer' "$api_url/api/v1/processing/jobs?limit=200")
+python3 -c 'import json,sys; j=next(x for x in json.load(sys.stdin) if x["jobId"]==sys.argv[1]); assert j["state"]==1 and j["leaseOwner"]=="p04-fairness-worker",j' "$bad_job" <<<"$fairness_jobs"
+# Restore the intentionally crashed negative fixture to its terminal test state.
+docker exec -e SQLCMDPASSWORD="$MAM_SQL_TEST_PASSWORD" mam-p02-sql "$sqlcmd_path" -S localhost -U sa -C -b -d MamP02Ci -Q "UPDATE dbo.MamProcessingJob SET State=3,LeaseOwner=NULL,LeaseExpiresAtUtc=NULL,LastHeartbeatAtUtc=NULL,CompletedAtUtc=SYSUTCDATETIME() WHERE JobId='$bad_job' AND LeaseOwner=N'p04-fairness-worker';"
+echo 'PASS: actual SQL-backed worker selected the aged low-priority job before a fresh inspect.'
 echo "PASS: P04 FFprobe metadata, versioned deterministic derivatives, video/image/audio/PDF preview strategies, durable crash recovery, retry/failure semantics, original preservation, audit and cross-device Web preview are verified."

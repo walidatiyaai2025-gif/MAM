@@ -44,6 +44,83 @@ public sealed class SqlServerBackupProtectionService : IBackupProtectionService
             throw new InvalidOperationException("Backup Storage target must be distinct from Primary Storage target.");
     }
 
+    // Read-only, bounded reconciliation against authoritative catalog identities.
+    public async Task<IReadOnlyList<StorageReconciliationItem>> ReconcileAsync(Guid? afterAssetId, int limit, CancellationToken cancellationToken = default)
+    {
+        var rows = new List<(Guid Id, string PrimaryTarget, string PrimaryKey, long Length, string Sha, string? BackupTarget, string? BackupKey)>();
+        await using (var connection = await _connections.OpenAsync(cancellationToken))
+        await using (var command = new SqlCommand(@"
+SELECT TOP (@limit) o.AssetId,o.StorageTargetId,o.ObjectKey,o.Length,o.Sha256,p.BackupTargetId,p.BackupObjectKey
+FROM dbo.MamMediaOriginal o LEFT JOIN dbo.MamBackupProtection p ON p.AssetId=o.AssetId
+WHERE (@after IS NULL OR o.AssetId>@after) ORDER BY o.AssetId;", connection) { CommandTimeout = _connections.CommandTimeoutSeconds })
+        {
+            command.Parameters.AddWithValue("@limit", Math.Clamp(limit, 1, 100));
+            command.Parameters.Add("@after", System.Data.SqlDbType.UniqueIdentifier).Value = (object?)afterAssetId ?? DBNull.Value;
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                rows.Add((reader.GetGuid(0),reader.GetString(1),reader.GetString(2),reader.GetInt64(3),reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5),reader.IsDBNull(6) ? null : reader.GetString(6)));
+        }
+        var result = new List<StorageReconciliationItem>(rows.Count);
+        foreach (var row in rows)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var primary = await VerifyLocationAsync(_primary,row.PrimaryTarget,row.PrimaryKey,row.Length,row.Sha,cancellationToken);
+            var backup = await VerifyLocationAsync(_backup,row.BackupTarget,row.BackupKey,row.Length,row.Sha,cancellationToken);
+            result.Add(new(row.Id,primary,backup,primary == "missing" && backup == "verified"));
+        }
+        return result;
+    }
+
+    public async Task<bool> RestoreMissingOriginalAsync(Guid assetId, string actor, CancellationToken token = default)
+    {
+        await using var connection = await _connections.OpenAsync(token);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, token);
+        await using var command = new SqlCommand(@"
+SELECT o.StorageTargetId,o.ObjectKey,o.Length,o.Sha256,p.BackupTargetId,p.BackupObjectKey
+FROM dbo.MamMediaOriginal o WITH (UPDLOCK,HOLDLOCK)
+JOIN dbo.MamBackupProtection p WITH (UPDLOCK,HOLDLOCK) ON p.AssetId=o.AssetId
+WHERE o.AssetId=@id
+AND NOT EXISTS (SELECT 1 FROM dbo.MamProcessingJob WITH (UPDLOCK,HOLDLOCK) WHERE AssetId=@id AND State=1)
+AND NOT EXISTS (SELECT 1 FROM dbo.MamBackupJob WITH (UPDLOCK,HOLDLOCK) WHERE AssetId=@id AND State=1);", connection, transaction) { CommandTimeout = _connections.CommandTimeoutSeconds };
+        command.Parameters.AddWithValue("@id",assetId);
+        string primaryTarget,primaryKey,sha,backupTarget,backupKey;
+        long length;
+        await using (var reader = await command.ExecuteReaderAsync(token))
+        {
+            if (!await reader.ReadAsync(token)) return false;
+            primaryTarget=reader.GetString(0); primaryKey=reader.GetString(1); length=reader.GetInt64(2);
+            sha=reader.GetString(3); backupTarget=reader.GetString(4); backupKey=reader.GetString(5);
+        }
+        if (await VerifyLocationAsync(_primary,primaryTarget,primaryKey,length,sha,token) != "missing" ||
+            await VerifyLocationAsync(_backup,backupTarget,backupKey,length,sha,token) != "verified") return false;
+        if (!(await _primary.GetHealthAsync(token)).IsReady) return false;
+        await using (var source = await _backup.OpenReadAsync(backupKey,token))
+            await _primary.WriteAsync(primaryKey,source,sha,token);
+        if (await VerifyLocationAsync(_primary,primaryTarget,primaryKey,length,sha,token) != "verified")
+            throw new InvalidDataException("Restored original failed independent verification.");
+        await transaction.CommitAsync(token);
+        await AuditAsync(assetId,actor,"storage.original.restored","Success","Missing original restored from verified backup; protection state unchanged.",CancellationToken.None);
+        return true;
+    }
+
+    private static async Task<string> VerifyLocationAsync(IStorageObjectStore store, string? target, string? key, long length, string sha, CancellationToken token)
+    {
+        if (target is null || key is null) return "not_registered";
+        if (!string.Equals(store.TargetId,target,StringComparison.OrdinalIgnoreCase)) return "target_mismatch";
+        try
+        {
+            var verification = await store.VerifyAsync(key,sha,token);
+            return !verification.Exists ? "missing" : verification.ChecksumMatches && verification.Length == length ? "verified" : "checksum_or_length_mismatch";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
+        {
+            return "unreadable";
+        }
+    }
+
+    public sealed record StorageReconciliationItem(Guid AssetId, string PrimaryStatus, string BackupStatus, bool VerifiedBackupRecoveryCandidate);
+
     public async Task<BackupProtectionHealth> GetHealthAsync(CancellationToken cancellationToken = default)
     {
         var primary = await _primary.GetHealthAsync(cancellationToken);
@@ -189,16 +266,37 @@ SELECT @@ROWCOUNT;", connection) { CommandTimeout = _connections.CommandTimeoutS
         return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
     }
 
+    public async Task RenewLeaseAsync(BackupJobLease lease, string workerId, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await _connections.OpenAsync(cancellationToken);
+        await using var command = new SqlCommand(@"
+UPDATE dbo.MamBackupJob SET LeaseExpiresAtUtc=DATEADD(second,@seconds,SYSUTCDATETIME()),
+ LastHeartbeatAtUtc=SYSUTCDATETIME(),UpdatedAtUtc=SYSUTCDATETIME()
+WHERE JobId=@jobId AND State=1 AND LeaseOwner=@worker AND AttemptCount=@attempt
+ AND LeaseExpiresAtUtc>SYSUTCDATETIME();", connection) { CommandTimeout = _connections.CommandTimeoutSeconds };
+        command.Parameters.AddWithValue("@seconds", Math.Max(15, _settings.Jobs.LeaseSeconds));
+        command.Parameters.AddWithValue("@jobId", lease.JobId);
+        command.Parameters.AddWithValue("@attempt", lease.AttemptCount);
+        command.Parameters.AddWithValue("@worker", workerId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Backup lease is no longer owned by this execution.");
+    }
+
     private async Task CompleteAsync(BackupJobLease lease, string workerId, CancellationToken cancellationToken)
     {
         await using var connection = await _connections.OpenAsync(cancellationToken);
         await using var command = new SqlCommand(@"
 SET XACT_ABORT ON; BEGIN TRANSACTION;
+IF NOT EXISTS (SELECT 1 FROM dbo.MamBackupJob WITH (UPDLOCK,HOLDLOCK)
+ WHERE JobId=@jobId AND AssetId=@assetId AND State=1 AND LeaseOwner=@worker
+ AND AttemptCount=@attempt AND LeaseExpiresAtUtc>SYSUTCDATETIME())
+ THROW 51001, 'Backup lease ownership lost.', 1;
 UPDATE dbo.MamBackupProtection SET State=1,AttemptCount=AttemptCount+1,LastAttemptAtUtc=SYSUTCDATETIME(),VerifiedAtUtc=SYSUTCDATETIME(),LastIntegrityCheckAtUtc=SYSUTCDATETIME(),LastError=NULL,UpdatedAtUtc=SYSUTCDATETIME() WHERE AssetId=@assetId;
 UPDATE dbo.MamBackupJob SET State=2,LeaseOwner=NULL,LeaseExpiresAtUtc=NULL,LastHeartbeatAtUtc=SYSUTCDATETIME(),LastError=NULL,UpdatedAtUtc=SYSUTCDATETIME() WHERE JobId=@jobId AND LeaseOwner=@worker;
 COMMIT TRANSACTION;", connection) { CommandTimeout = _connections.CommandTimeoutSeconds };
         command.Parameters.AddWithValue("@assetId", lease.AssetId);
         command.Parameters.AddWithValue("@jobId", lease.JobId);
+        command.Parameters.AddWithValue("@attempt", lease.AttemptCount);
         command.Parameters.AddWithValue("@worker", workerId);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -210,6 +308,10 @@ COMMIT TRANSACTION;", connection) { CommandTimeout = _connections.CommandTimeout
         await using var connection = await _connections.OpenAsync(cancellationToken);
         await using var command = new SqlCommand(@"
 SET XACT_ABORT ON; BEGIN TRANSACTION;
+IF NOT EXISTS (SELECT 1 FROM dbo.MamBackupJob WITH (UPDLOCK,HOLDLOCK)
+ WHERE JobId=@jobId AND AssetId=@assetId AND State=1 AND LeaseOwner=@worker
+ AND AttemptCount=@attempt AND LeaseExpiresAtUtc>SYSUTCDATETIME())
+ THROW 51001, 'Backup lease ownership lost.', 1;
 UPDATE dbo.MamBackupProtection SET State=@state,AttemptCount=AttemptCount+1,LastAttemptAtUtc=SYSUTCDATETIME(),VerifiedAtUtc=NULL,LastError=@error,UpdatedAtUtc=SYSUTCDATETIME() WHERE AssetId=@assetId;
 UPDATE dbo.MamBackupJob SET State=CASE WHEN @retry=1 THEN 0 ELSE 3 END,AvailableAtUtc=CASE WHEN @retry=1 THEN DATEADD(second,@backoff,SYSUTCDATETIME()) ELSE AvailableAtUtc END,LeaseOwner=NULL,LeaseExpiresAtUtc=NULL,LastError=@error,UpdatedAtUtc=SYSUTCDATETIME() WHERE JobId=@jobId AND LeaseOwner=@worker;
 COMMIT TRANSACTION;", connection) { CommandTimeout = _connections.CommandTimeoutSeconds };
@@ -217,6 +319,7 @@ COMMIT TRANSACTION;", connection) { CommandTimeout = _connections.CommandTimeout
         command.Parameters.AddWithValue("@error", error);
         command.Parameters.AddWithValue("@assetId", lease.AssetId);
         command.Parameters.AddWithValue("@jobId", lease.JobId);
+        command.Parameters.AddWithValue("@attempt", lease.AttemptCount);
         command.Parameters.AddWithValue("@worker", workerId);
         command.Parameters.AddWithValue("@retry", retry);
         command.Parameters.AddWithValue("@backoff", backoff);

@@ -98,6 +98,11 @@ printf 'P06 verified backup payload %s\n' "$(date +%s%N)" >"$work/asset-a.mp4"
 a_info=$(upload_file "$work/asset-a.mp4" 'P06 Protected Asset'); IFS='|' read -r a_id a_key a_sha a_len <<<"$a_info"
 a_primary="$PWD/.mam-dev/primary/${a_key//\//\/}"; a_primary_before=$(sha256sum "$a_primary"|awk '{print $1}')
 queue
+# The asset has queued backup work; deletion must not alter either catalog or Primary.
+busy_status=$(curl --silent -o "$work/delete-busy.json" -w '%{http_code}' -X DELETE -H 'X-MAM-Dev-User: admin' "$api_url/api/v1/admin/assets/$a_id")
+[[ "$busy_status" == 409 ]]
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["error"]=="asset_busy"' "$work/delete-busy.json"
+[[ "$(sha256sum "$a_primary"|awk '{print $1}')" == "$a_sha" ]]
 python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["state"]==0 and d["verifiedAtUtc"] is None' <<<"$(get_state "$a_id")"
 run_until_state "$a_id" 1 p06-copy 20
 protected=$(get_state "$a_id")
@@ -106,6 +111,22 @@ a_backup_key=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["backupObj
 [[ -f "$a_backup" && "$(sha256sum "$a_backup"|awk '{print $1}')" == "$a_sha" && "$(stat -c %s "$a_backup")" == "$a_len" ]] || { echo 'FAIL: verified Backup parity failed.' >&2; exit 1; }
 [[ "$(sha256sum "$a_primary"|awk '{print $1}')" == "$a_primary_before" ]] || { echo 'FAIL: Primary changed during Backup copy.' >&2; exit 1; }
 
+# Exercise actual Web proxy, SQL catalog, independent storage and recovery authorization.
+restore_url="$api_url/api/v1/protection/reconciliation/$a_id/restore"
+[[ "$(curl --silent -o /dev/null -w '%{http_code}' -X POST -H 'X-MAM-Dev-User: viewer' "$restore_url")" == 403 ]]
+[[ "$(curl --silent -o /dev/null -w '%{http_code}' -X POST -H 'X-MAM-Dev-User: admin' "$restore_url")" == 409 ]]
+mv "$a_primary" "$work/primary-held"
+printf 'CORRUPTION' >>"$a_backup"
+[[ "$(curl --silent -o /dev/null -w '%{http_code}' -X POST -H 'X-MAM-Dev-User: admin' "$restore_url")" == 409 ]]
+[[ ! -e "$a_primary" ]]
+cp "$work/primary-held" "$a_backup"
+scan=$(curl --fail --silent "$web_url/client-api/protection/reconciliation?limit=100")
+python3 -c 'import json,sys; r=next(x for x in json.load(sys.stdin) if x["assetId"]==sys.argv[1]); assert r["primaryStatus"]=="missing" and r["backupStatus"]=="verified" and r["verifiedBackupRecoveryCandidate"] is True' "$a_id" <<<"$scan"
+curl --fail --silent -X POST "$web_url/client-api/protection/reconciliation/$a_id/restore" >/dev/null
+[[ "$(sha256sum "$a_primary"|awk '{print $1}')" == "$a_sha" ]]
+[[ "$(sha256sum "$a_backup"|awk '{print $1}')" == "$a_sha" ]]
+[[ "$(curl --silent -o /dev/null -w '%{http_code}' -X POST -H 'X-MAM-Dev-User: admin' "$restore_url")" == 409 ]]
+echo 'PASS: busy deletion, recovery authorization, corruption rejection, missing-original recovery via Web, no overwrite.'
 printf 'CORRUPTION' >>"$a_backup"
 curl --fail --silent -X POST -H 'X-MAM-Dev-User: admin' "$api_url/api/v1/protection/integrity/recheck?olderThanHours=0" >/dev/null
 run_until_state "$a_id" 3 p06-integrity 20

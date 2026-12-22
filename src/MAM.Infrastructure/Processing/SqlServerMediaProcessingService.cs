@@ -127,6 +127,10 @@ public sealed class SqlServerMediaProcessingService : IMediaProcessingService
                 UPDATE dbo.MamProcessingJob SET State=0,LeaseOwner=NULL,LeaseExpiresAtUtc=NULL,LastHeartbeatAtUtc=NULL,
                     LastError=N'Recovered stale processing lease.',UpdatedAtUtc=@Now
                 WHERE State=1 AND LeaseExpiresAtUtc < @Now AND AttemptCount < @MaxAttempts;
+                UPDATE dbo.MamProcessingJob SET State=3,LeaseOwner=NULL,LeaseExpiresAtUtc=NULL,LastHeartbeatAtUtc=NULL,
+                    LastError=N'Processing attempt limit exhausted; no active lease remains.',CompletedAtUtc=@Now,UpdatedAtUtc=@Now
+                WHERE AttemptCount >= @MaxAttempts
+                  AND (State=0 OR (State=1 AND LeaseExpiresAtUtc < @Now));
                 """;
             await using var recover = new SqlCommand(recoverSql, connection, transaction) { CommandTimeout = _connections.CommandTimeoutSeconds };
             recover.Parameters.AddWithValue("@Now", now);
@@ -138,6 +142,7 @@ public sealed class SqlServerMediaProcessingService : IMediaProcessingService
             SELECT TOP (1) JobId FROM dbo.MamProcessingJob WITH (UPDLOCK,READPAST,ROWLOCK)
             WHERE State=0 AND AttemptCount < @MaxAttempts
             ORDER BY CASE
+                WHEN CreatedAtUtc <= DATEADD(minute,-15,@Now) THEN -1
                 WHEN ProfileId IN (N'video-proxy-v1',N'image-preview-v1',N'audio-preview-v1') THEN 2
                 WHEN ProfileId IN (N'visual-segments-v1',N'visual-index-v1') THEN 1
                 ELSE 0
@@ -147,6 +152,7 @@ public sealed class SqlServerMediaProcessingService : IMediaProcessingService
         await using (var select = new SqlCommand(selectSql, connection, transaction) { CommandTimeout = _connections.CommandTimeoutSeconds })
         {
             select.Parameters.AddWithValue("@MaxAttempts", _settings.Jobs.MaxAttempts);
+            select.Parameters.AddWithValue("@Now", now);
             id = await select.ExecuteScalarAsync(cancellationToken) as Guid?;
         }
         if (id is null)
